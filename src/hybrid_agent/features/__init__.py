@@ -19,11 +19,21 @@ from hybrid_agent.features.registry import (
     FeatureRegistry,
     default_feature_registry,
 )
+from hybrid_agent.features.sentiment import (
+    BaseSentimentScorer,
+    FinancialLexiconSentimentScorer,
+    SentimentResult,
+    SentimentTimelineBuilder,
+)
 
 __all__ = [
+    "BaseSentimentScorer",
     "FeatureMetadata",
     "FeaturePipeline",
     "FeatureRegistry",
+    "FinancialLexiconSentimentScorer",
+    "SentimentResult",
+    "SentimentTimelineBuilder",
     "StatefulIncrementalFeatureEngine",
     "compute_adx",
     "compute_atr",

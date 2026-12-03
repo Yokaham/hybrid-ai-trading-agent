@@ -58,6 +58,9 @@ htmlcov/
 data/raw/
 data/processed/
 data/market_data/
+data/models/
+data/experience/
+*.pkl
 *.parquet
 *.duckdb
 *.duckdb.wal

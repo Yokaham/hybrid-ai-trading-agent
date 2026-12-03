@@ -21,45 +21,45 @@
                                        |
                                        v
 +---------------------------------------------------------------------------------+
-| Milestone 3: Event-Driven Backtesting Engine & Execution Simulation (ACTIVE)    |
+| Milestone 3: Event-Driven Backtesting Engine & Execution Simulation (COMPLETED) |
 | - Milestone 3A: Framework evaluation (ML4T vs LEAN) & prototype (COMPLETED).    |
 | - Milestone 3B: Native event-driven simulation engine with chronological queue. |
 | - Realistic microstructure: bid/ask execution, commission, slippage, liquidity. |
 | - Conservative stop-first order matching & multi-currency CashBook accounting.  |
+| - BacktestRunner & MonteCarloValidator stress testing.                        |
 +---------------------------------------------------------------------------------+
                                        |
                                        v
 +---------------------------------------------------------------------------------+
-| Milestone 4: Baseline Rule-Based Strategies & Performance Benchmarking          |
-| - Classical rule-based strategies: Moving average crossovers, breakout channels,|
-|   and mean-reversion bands with deterministic logic.                            |
+| Milestone 4: Baseline Rule-Based Strategies & Benchmarking (COMPLETED)          |
+| - TrendMomentumStrategy (EMA/ADX/RSI/MACD/ATR) & ScalpingStrategy + HTF trend.  |
 | - Rigorous baseline benchmarking under realistic transaction friction.          |
 | - Standardized performance analytics: Sharpe, Sortino, Calmar, Max Drawdown.    |
 +---------------------------------------------------------------------------------+
                                        |
                                        v
 +---------------------------------------------------------------------------------+
-| Milestone 5: Machine Learning Signal Synthesis & Hyperparameter Optimization    |
-| - LightGBM probabilistic classification and regression modeling.                |
-| - Combinatorial Purged Cross-Validation (CPCV) and embargo schemes.             |
-| - Optuna study orchestration for Bayesian parameter search.                     |
-| - ML signal validation against established rule-based baselines in backtester.  |
+| Milestone 5: ML Signal Synthesis, Local LLM & Optimization (COMPLETED)          |
+| - GPU+CPU LightGBMSignalModel (CUDA XGBoost + LightGBM) on [Chart + News].      |
+| - Local Ollama (qwen3:8b) Market Researcher & multi-source news sentiment.      |
+| - WalkForwardOptimizer (Optuna) & per-symbol caching (SymbolModelManager).      |
+| - HybridAIStrategy enforcing unanimous 4-engine consensus.                      |
 +---------------------------------------------------------------------------------+
                                        |
                                        v
 +---------------------------------------------------------------------------------+
-| Milestone 6: Multi-Asset Capital Allocation & Advanced Portfolio Risk           |
+| Milestone 6: Multi-Asset Capital Allocation & Portfolio Risk (COMPLETED)        |
+| - ProfitAllocator: Crypto-to-assets reinvestment & scalping phase transition.   |
 | - Multi-currency monetary risk conversion and real-time tick value valuation.   |
-| - Dynamic volatility-adjusted position sizing (fractional Kelly / ATR scaling). |
-| - Portfolio correlation caps, multi-tier circuit breakers, and drawdowns.       |
+| - Portfolio exposure caps, circuit breakers, and ExperienceStore self-learning. |
 +---------------------------------------------------------------------------------+
                                        |
                                        v
 +---------------------------------------------------------------------------------+
-| Milestone 7: Simulated Paper Execution & Audit Telemetry                        |
-| - Safe PaperSimulatedBroker execution engine.                                   |
-| - Structured immutable JSONL event logs and trade journal auditability.         |
-| - Real-time metrics streaming and invariant verification monitors.              |
+| Milestone 7: Paper/Demo Execution & Cross-Platform UI (COMPLETED)               |
+| - PaperBroker, MT5Broker (XM Demo), AlpacaBroker, and CCXTBroker.               |
+| - LiveTradingAgent loop with pre-trade RiskEngine & ExperienceStore logging.    |
+| - Cross-platform Web Dashboard, Desktop GUI, and unified CLI.                   |
 +---------------------------------------------------------------------------------+
 ```
 

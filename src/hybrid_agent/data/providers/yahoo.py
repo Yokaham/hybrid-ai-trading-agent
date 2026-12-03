@@ -52,11 +52,32 @@ class YahooFinanceHistoricalProvider(HistoricalMarketDataProvider):
             return False
 
     def format_symbol(self, symbol: str) -> str:
-        """Maps internal symbols to Yahoo Finance conventions."""
+        """Maps internal or XM CFD symbols to Yahoo Finance conventions."""
         cleaned = symbol.strip().upper()
+        for sep in (".", "#"):
+            if sep in cleaned:
+                cleaned = cleaned.split(sep, 1)[0]
+        if len(cleaned) == 7 and cleaned.endswith("M") and cleaned[:6].isalpha():
+            cleaned = cleaned[:6]
+
+        cfd_map = {
+            "XAUUSD": "GC=F",
+            "GOLD": "GC=F",
+            "XAGUSD": "SI=F",
+            "SILVER": "SI=F",
+            "US500": "^GSPC",
+            "NAS100": "^NDX",
+            "US30": "^DJI",
+            "UK100": "^FTSE",
+            "GER40": "^GDAXI",
+            "BTCUSD": "BTC-USD",
+            "ETHUSD": "ETH-USD",
+        }
+        if cleaned in cfd_map:
+            return cfd_map[cleaned]
+
         # If 6-letter FX pair like EURUSD, map to EURUSD=X
         if len(cleaned) == 6 and cleaned.isalpha() and not cleaned.endswith("=X"):
-            # Common currency abbreviations
             common_fx = {"EUR", "USD", "GBP", "JPY", "CHF", "AUD", "CAD", "NZD"}
             if cleaned[:3] in common_fx and cleaned[3:] in common_fx:
                 return f"{cleaned}=X"
@@ -98,16 +119,8 @@ class YahooFinanceHistoricalProvider(HistoricalMarketDataProvider):
         yf_symbol = self.format_symbol(symbol)
         yf_interval = self.map_timeframe(timeframe)
 
-        # For intraday timeframes, pass full ISO datetime strings; for daily/weekly pass date strings
-        is_intraday = timeframe in (Timeframe.M1, Timeframe.M5, Timeframe.M15, Timeframe.H1)
-        start_param: str = (
-            start_utc.strftime("%Y-%m-%d %H:%M:%S")
-            if is_intraday
-            else start_utc.strftime("%Y-%m-%d")
-        )
-        end_param: str = (
-            end_utc.strftime("%Y-%m-%d %H:%M:%S") if is_intraday else end_utc.strftime("%Y-%m-%d")
-        )
+        start_param: str = start_utc.strftime("%Y-%m-%d")
+        end_param: str = end_utc.strftime("%Y-%m-%d")
 
         try:
             ticker = yf.Ticker(yf_symbol)

@@ -94,6 +94,11 @@ from hybrid_agent.execution.backtest.portfolio import (
     StaleFXRateError,
     TimestampedCurrencyConverter,
 )
+from hybrid_agent.execution.backtest.runner import (
+    BacktestConfig,
+    BacktestMetrics,
+    BacktestRunner,
+)
 from hybrid_agent.execution.backtest.slippage import (
     FixedSlippageModel,
     VolumeShareSlippageModel,
@@ -117,7 +122,10 @@ __all__ = [
     "AccountingClassification",
     "AccountingLedger",
     "BacktestCompletedEvent",
+    "BacktestConfig",
     "BacktestCurrencyAdapter",
+    "BacktestMetrics",
+    "BacktestRunner",
     "BracketError",
     "BracketExposureBreachError",
     "BracketNotFoundError",

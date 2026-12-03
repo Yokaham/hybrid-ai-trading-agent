@@ -62,15 +62,15 @@ The Hybrid AI Trading Agent is organized into seven autonomous layers, connected
 
 | Subpackage | Namespace | Responsibility |
 | :--- | :--- | :--- |
+| **App & CLI** | `hybrid_agent.app`, `hybrid_agent.cli` | Cross-platform Web Dashboard (`web.py`), Desktop GUI (`desktop.py`), and unified CLI (`cli.py`). |
 | **Config** | `hybrid_agent.config` | Pydantic-based validated settings, environment isolation, safety overrides. |
 | **Core** | `hybrid_agent.core` | Domain primitives (`Tick`, `Bar`, `Order`, `Position`, `InstrumentSpecification`), state transitions, constants. |
-| **Data** | `hybrid_agent.data` | Ingestion, validation, point-in-time timestamp alignment, storage abstractions. |
-| **Features** | `hybrid_agent.features` | Streaming and batch feature calculators, stationary transformations. |
-| **Strategy** | `hybrid_agent.strategy` | Multi-signal coordination, portfolio allocation, rule-based baselines. |
+| **Data** | `hybrid_agent.data` | Historical/live market & news ingestion (`YahooNewsProvider`, `HistoricalGDELTNewsProvider`), validation, Parquet/DuckDB storage. |
+| **Features** | `hybrid_agent.features` | Streaming and batch technical indicators, chart pattern features (`chart_features.py`), and news sentiment scoring (`sentiment.py`). |
+| **Strategy** | `hybrid_agent.strategy` | `TrendMomentumStrategy`, `ScalpingStrategy` + `compute_htf_trend`, and `HybridAIStrategy` (4-engine unanimous consensus). |
 | **Risk** | `hybrid_agent.risk` | Pre-trade risk firewall, monetary risk calculations, tick valuation, fail-closed currency conversion. |
-| **Execution** | `hybrid_agent.execution` | Event-driven backtester, paper-trading broker interface, order lifecycle state machine, fill simulation. |
-| **Models** | `hybrid_agent.models` | ML estimators, model persistence, inference pipelines, uncertainty estimates. |
-| **Monitoring**| `hybrid_agent.monitoring`| Telemetry, structured audit logs, performance reporting. |
+| **Execution** | `hybrid_agent.execution` | Event-driven backtester (`runner.py`, `monte_carlo.py`), `LiveTradingAgent`, and broker adapters (`PaperBroker`, `MT5Broker`, `AlpacaBroker`, `CCXTBroker`). |
+| **Models** | `hybrid_agent.models` | GPU+CPU `LightGBMSignalModel`, `SymbolModelManager`, `OllamaManager` (`qwen3:8b`), `WalkForwardOptimizer`, `ExperienceStore`, `ProfitAllocator`. |
 
 ---
 
