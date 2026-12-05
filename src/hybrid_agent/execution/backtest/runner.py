@@ -35,6 +35,7 @@ from hybrid_agent.execution.backtest.liquidity import (
     DefaultLiquidityModel,
     MissingBarVolumePolicy,
 )
+from hybrid_agent.execution.backtest.monte_carlo import MonteCarloReport, MonteCarloValidator
 from hybrid_agent.execution.backtest.order_manager import OrderManager
 from hybrid_agent.execution.backtest.portfolio import (
     AccountingClassification,
@@ -95,6 +96,29 @@ class BacktestMetrics:
     max_drawdown_pct: float
     sharpe_ratio: float
     equity_curve: tuple[tuple[datetime, float], ...]
+    sortino_ratio: float = 0.0
+    calmar_ratio: float = 0.0
+    profit_factor: float = 0.0
+    expectancy: float = 0.0
+    buy_and_hold_return_pct: float = 0.0
+    monte_carlo: MonteCarloReport | None = None
+
+
+def compute_annualization_factor(bars: Sequence[Bar], symbol: str) -> float:
+    """Compute observation annualization factor from bar timeframe and asset calendar."""
+    sym = symbol.upper()
+    is_crypto = any(tok in sym for tok in ("BTC", "ETH", "SOL", "USDT", "-USD"))
+    trading_days = 365.0 if is_crypto else 252.0
+    if not bars:
+        return trading_days
+    tf_seconds = bars[0].timeframe.timedelta.total_seconds()
+    if tf_seconds <= 0:
+        return trading_days
+    hours_per_day = 24.0 if (is_crypto or len(sym) == 6) else 6.5
+    bars_per_day = max(1.0, (hours_per_day * 3600.0) / tf_seconds)
+    if tf_seconds >= 86400:
+        return trading_days / max(1.0, tf_seconds / 86400.0)
+    return trading_days * bars_per_day
 
 
 class _BarMarketDataSource:
@@ -342,13 +366,44 @@ class BacktestRunner:
             for i in range(1, len(equity_curve))
             if equity_curve[i - 1][1] > 0
         ]
+        ann_factor = compute_annualization_factor(ordered_bars, symbol)
         sharpe = 0.0
+        sortino = 0.0
         if len(returns) > 1:
             mean_r = sum(returns) / len(returns)
             var_r = sum((r - mean_r) ** 2 for r in returns) / (len(returns) - 1)
             std_r = math.sqrt(var_r)
             if std_r > 1e-12:
-                sharpe = (mean_r / std_r) * math.sqrt(252.0)
+                sharpe = (mean_r / std_r) * math.sqrt(ann_factor)
+            downside = [min(0.0, r) ** 2 for r in returns]
+            down_dev = math.sqrt(sum(downside) / len(returns))
+            if down_dev > 1e-12:
+                sortino = (mean_r / down_dev) * math.sqrt(ann_factor)
+
+        gross_profit = sum(p for p in trade_pnls if p > 0)
+        gross_loss = abs(sum(p for p in trade_pnls if p < 0))
+        profit_factor = (
+            (gross_profit / gross_loss)
+            if gross_loss > 1e-12
+            else (gross_profit if gross_profit > 0 else 0.0)
+        )
+        expectancy = (sum(trade_pnls) / closed_trades) if closed_trades > 0 else 0.0
+
+        years = max(1e-6, len(ordered_bars) / ann_factor)
+        ann_return_pct = return_pct / years
+        calmar = (
+            (ann_return_pct / result.max_drawdown_pct) if result.max_drawdown_pct > 1e-9 else 0.0
+        )
+
+        first_px = float(ordered_bars[0].open)
+        last_px = float(ordered_bars[-1].close)
+        buy_and_hold_pct = ((last_px - first_px) / first_px) * 100.0 if first_px > 0 else 0.0
+
+        mc_report: MonteCarloReport | None = None
+        if len(trade_pnls) >= 2:
+            mc_report = MonteCarloValidator(simulations=200, seed=42).run(
+                trade_pnls, initial_equity=self.config.initial_cash
+            )
 
         return BacktestMetrics(
             symbol=symbol,
@@ -365,4 +420,10 @@ class BacktestRunner:
             max_drawdown_pct=result.max_drawdown_pct,
             sharpe_ratio=sharpe,
             equity_curve=tuple(equity_curve),
+            sortino_ratio=sortino,
+            calmar_ratio=calmar,
+            profit_factor=profit_factor,
+            expectancy=expectancy,
+            buy_and_hold_return_pct=buy_and_hold_pct,
+            monte_carlo=mc_report,
         )
