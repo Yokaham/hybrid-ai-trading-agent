@@ -1,10 +1,12 @@
 """Autonomous live/paper trading loop connecting Broker, Features, News/Sentiment, Risk, and Strategy."""
 
+import json
 import logging
 import time
 from collections.abc import Mapping, Sequence
-from datetime import UTC, datetime
-from typing import Protocol, runtime_checkable
+from datetime import UTC, date, datetime
+from pathlib import Path
+from typing import Any, Protocol, runtime_checkable
 
 from hybrid_agent.core.constants import OrderStatus
 from hybrid_agent.core.models import Bar, InstrumentSpecification, Order, Timeframe
@@ -30,8 +32,15 @@ class BarFetchingBroker(Protocol):
     def get_latest_bars(self, symbol: str, timeframe: Timeframe, count: int = 120) -> list[Bar]: ...
 
 
+@runtime_checkable
+class BarProcessingBroker(Protocol):
+    """Protocol for simulated/paper brokers that match resting orders on closed bars."""
+
+    def process_bar(self, bar: Bar) -> int: ...
+
+
 class LiveTradingAgent:
-    """Autonomous multi-market trading agent for paper trading and XM MT5 competitions."""
+    """Autonomous multi-market trading agent for paper trading and demo accounts."""
 
     def __init__(
         self,
@@ -46,6 +55,8 @@ class LiveTradingAgent:
         timeframe: Timeframe = Timeframe.H1,
         bar_lookback: int = 120,
         allow_short: bool = True,
+        state_path: str | Path | None = None,
+        audit_log_path: str | Path | None = None,
     ) -> None:
         self.broker = broker
         self.strategy = strategy
@@ -57,14 +68,57 @@ class LiveTradingAgent:
         self.timeframe = timeframe
         self.bar_lookback = bar_lookback
         self.allow_short = allow_short
+        self.state_path = Path(state_path) if state_path is not None else None
+        self.audit_log_path = Path(audit_log_path) if audit_log_path is not None else None
 
         self._peak_equity: float | None = None
         self._day_open_equity: float | None = None
-        self._current_day = datetime.now(UTC).date()
+        self._current_day: date = datetime.now(UTC).date()
         self._last_processed_bar_end: dict[str, datetime] = {}
+        self._load_state()
+
+    def _load_state(self) -> None:
+        if self.state_path is None or not self.state_path.exists():
+            return
+        try:
+            raw = json.loads(self.state_path.read_text(encoding="utf-8"))
+            self._peak_equity = raw.get("peak_equity")
+            self._day_open_equity = raw.get("day_open_equity")
+            if raw.get("current_day"):
+                self._current_day = date.fromisoformat(str(raw["current_day"]))
+            self._last_processed_bar_end = {
+                sym: datetime.fromisoformat(ts)
+                for sym, ts in (raw.get("last_processed_bar_end") or {}).items()
+            }
+        except Exception as exc:  # noqa: BLE001
+            logger.warning(
+                "Failed to restore LiveTradingAgent state from %s: %s", self.state_path, exc
+            )
+
+    def _save_state(self) -> None:
+        if self.state_path is None:
+            return
+        self.state_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "peak_equity": self._peak_equity,
+            "day_open_equity": self._day_open_equity,
+            "current_day": self._current_day.isoformat(),
+            "last_processed_bar_end": {
+                sym: ts.isoformat() for sym, ts in self._last_processed_bar_end.items()
+            },
+        }
+        self.state_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+
+    def _audit(self, event_type: str, data: dict[str, Any]) -> None:
+        if self.audit_log_path is None:
+            return
+        self.audit_log_path.parent.mkdir(parents=True, exist_ok=True)
+        entry = {"ts": datetime.now(UTC).isoformat(), "event": event_type, **data}
+        with self.audit_log_path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(entry) + "\n")
 
     def run_once(self, symbols: Sequence[str]) -> list[Order]:
-        """Run one full analysis, risk-check, and order-submission cycle across symbols."""
+        """Run one full analysis, bar-matching, risk-check, and order-submission cycle."""
         equity = self.broker.get_equity()
         if equity <= 0.0:
             return []
@@ -78,7 +132,6 @@ class LiveTradingAgent:
 
         drawdown_pct = max(0.0, (self._peak_equity - equity) / self._peak_equity)
         daily_loss_pct = max(0.0, (self._day_open_equity - equity) / self._day_open_equity)
-        open_positions = {p.symbol: p for p in self.broker.get_positions()}
         submitted_orders: list[Order] = []
 
         for symbol in symbols:
@@ -97,14 +150,38 @@ class LiveTradingAgent:
             if len(bars) < 55:
                 continue
 
-            # Exclude still-forming bar if its end_time is in the future
             closed_bars = [b for b in bars if b.end_time <= now_utc] or bars[:-1]
             if not closed_bars:
                 continue
 
             latest_bar = closed_bars[-1]
-            if self._last_processed_bar_end.get(symbol) == latest_bar.end_time:
+            last_seen = self._last_processed_bar_end.get(symbol)
+            if last_seen is not None and latest_bar.end_time <= last_seen:
                 continue
+
+            # 1. Process any newly closed bars on simulated brokers BEFORE evaluating new signals
+            #    so orders submitted on bar t cannot fill on bar t (zero lookahead).
+            if isinstance(self.broker, BarProcessingBroker):
+                unseen_bars = (
+                    [b for b in closed_bars if b.end_time > last_seen]
+                    if last_seen is not None
+                    else [latest_bar]
+                )
+                for b in unseen_bars:
+                    fills = self.broker.process_bar(b)
+                    if fills > 0:
+                        self._audit(
+                            "paper_fills",
+                            {"symbol": symbol, "bar_end": b.end_time.isoformat(), "fills": fills},
+                        )
+
+            # Refresh equity and positions after bar matching
+            equity = self.broker.get_equity()
+            if equity > (self._peak_equity or 0.0):
+                self._peak_equity = equity
+            drawdown_pct = max(0.0, (self._peak_equity - equity) / self._peak_equity)
+            daily_loss_pct = max(0.0, (self._day_open_equity - equity) / self._day_open_equity)
+            open_positions = {p.symbol: p for p in self.broker.get_positions()}
 
             fe = ChartFeatureExtractor()
             features: dict[str, float] = {}
@@ -164,12 +241,34 @@ class LiveTradingAgent:
                 reference_price=float(latest_bar.close),
             )
             if not check.approved:
+                self._audit(
+                    "risk_rejected",
+                    {"symbol": symbol, "order_id": proposed.id, "reason": check.reason},
+                )
                 logger.info("Risk rejected %s %s: %s", symbol, proposed.side.value, check.reason)
                 continue
 
-            proposed.transition_to(OrderStatus.APPROVED, timestamp=now_utc)
-            executed = self.broker.submit_order(proposed)
+            proposed.transition_to(OrderStatus.APPROVED, timestamp=latest_bar.end_time)
+            try:
+                executed = self.broker.submit_order(proposed)
+            except Exception as exc:  # noqa: BLE001
+                self._audit(
+                    "submission_rejected",
+                    {"symbol": symbol, "order_id": proposed.id, "reason": str(exc)},
+                )
+                logger.warning("Order submission failed for %s: %s", symbol, exc)
+                continue
+
             submitted_orders.append(executed)
+            self._audit(
+                "order_submitted",
+                {
+                    "symbol": symbol,
+                    "order_id": executed.id,
+                    "side": executed.side.value,
+                    "qty": executed.quantity,
+                },
+            )
             logger.info(
                 "Submitted %s %s qty=%.4f SL=%s TP=%s",
                 symbol,
@@ -179,6 +278,7 @@ class LiveTradingAgent:
                 executed.take_profit_price,
             )
 
+        self._save_state()
         return submitted_orders
 
     def run_loop(
