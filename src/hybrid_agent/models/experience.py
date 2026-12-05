@@ -69,3 +69,56 @@ class ExperienceStore:
                 )
         records.sort(key=lambda r: r.timestamp)
         return records
+
+    def record_outcome(
+        self,
+        *,
+        symbol: str,
+        timestamp: datetime,
+        realized_pnl: float,
+        win: bool,
+        regime: str = "UNKNOWN",
+    ) -> None:
+        """Record realized trade outcome for drift and performance tracking."""
+        utc_ts = validate_utc_timestamp(timestamp)
+        outcome_path = self.path.with_suffix(".outcomes.jsonl")
+        outcome_path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {
+            "symbol": symbol.strip().upper(),
+            "timestamp": utc_ts.isoformat(),
+            "realized_pnl": float(realized_pnl),
+            "win": bool(win),
+            "regime": regime,
+        }
+        with outcome_path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(payload) + "\n")
+
+    def compute_rolling_win_rate(self, symbol: str | None = None, window: int = 20) -> float | None:
+        """Compute rolling win rate over recent realized trade outcomes."""
+        outcome_path = self.path.with_suffix(".outcomes.jsonl")
+        if not outcome_path.exists():
+            return None
+        clean_sym = symbol.strip().upper() if symbol else None
+        wins: list[bool] = []
+        with outcome_path.open("r", encoding="utf-8") as f:
+            for line in f:
+                text = line.strip()
+                if not text:
+                    continue
+                raw = json.loads(text)
+                if clean_sym is not None and str(raw["symbol"]).upper() != clean_sym:
+                    continue
+                wins.append(bool(raw["win"]))
+        if not wins:
+            return None
+        recent = wins[-max(1, window) :]
+        return sum(1 for w in recent if w) / len(recent)
+
+    def detect_drift(
+        self, symbol: str | None = None, *, window: int = 20, min_win_rate: float = 0.35
+    ) -> bool:
+        """Return True when rolling win rate falls below min_win_rate."""
+        wr = self.compute_rolling_win_rate(symbol, window=window)
+        if wr is None:
+            return False
+        return wr < min_win_rate

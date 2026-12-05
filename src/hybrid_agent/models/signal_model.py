@@ -1,9 +1,10 @@
 """GPU XGBoost + Multi-Core CPU LightGBM ensemble trained on [Chart Patterns + News]."""
 
+import hashlib
 import pickle
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -61,6 +62,22 @@ DEFAULT_FEATURE_COLUMNS: tuple[str, ...] = (
 
 
 @dataclass(frozen=True)
+class ModelMetadata:
+    """Versioned model persistence metadata for validation and auditability."""
+
+    model_version: str
+    symbol: str
+    timeframe: str
+    feature_names: tuple[str, ...]
+    train_start: str
+    train_end: str
+    dataset_hash: str
+    val_accuracy: float
+    val_logloss: float
+    created_at: str
+
+
+@dataclass(frozen=True)
 class ModelTrainingReport:
     """Summary metrics from fitting the regularized GPU+CPU ensemble."""
 
@@ -70,6 +87,9 @@ class ModelTrainingReport:
     val_accuracy: float
     device_used: str
     feature_names: tuple[str, ...]
+    val_logloss: float = 0.0
+    purge_bars: int = 0
+    embargo_bars: int = 0
 
 
 class LightGBMSignalModel:
@@ -98,6 +118,7 @@ class LightGBMSignalModel:
         self._model: lgb.Booster | None = None
         self._xgb_model: xgb.Booster | None = None
         self._device_used: str = "cpu"
+        self.metadata: ModelMetadata | None = None
 
     @property
     def is_fitted(self) -> bool:
@@ -209,18 +230,36 @@ class LightGBMSignalModel:
             raise ValueError("No complete feature rows in experience records")
         return np.asarray(rows, dtype=np.float64), np.asarray(labels, dtype=np.int32)
 
-    def fit(self, X: np.ndarray, y: np.ndarray) -> ModelTrainingReport:
-        """Fit regularized XGBoost (GPU CUDA if available) + LightGBM (multi-core CPU) with early stopping."""
+    def fit(
+        self,
+        X: np.ndarray,
+        y: np.ndarray,
+        *,
+        purge_bars: int = 10,
+        embargo_bars: int = 5,
+    ) -> ModelTrainingReport:
+        """Fit regularized XGBoost + LightGBM with purged/embargoed chronological validation."""
         if X.ndim != 2 or X.shape[1] != len(self.feature_names):
             raise ValueError(f"Expected X shape (N, {len(self.feature_names)}), got {X.shape}")
         if len(X) < 10:
             raise ValueError(f"Need at least 10 training samples, got {len(X)}")
 
-        # Chronological 80/20 split for early stopping so trees cannot memorize noise
+        # Purged & embargoed chronological 80/20 split so overlapping labels cannot leak
         val_split = max(int(len(X) * 0.8), len(X) - max(10, len(X) // 5))
-        if val_split >= len(X) - 2:
+        eff_purge = max(0, purge_bars)
+        eff_embargo = max(0, embargo_bars)
+        tr_end = val_split - eff_purge
+        val_start = val_split + eff_embargo
+        if tr_end >= 10 and val_start <= len(X) - 4:
+            X_tr, y_tr = X[:tr_end], y[:tr_end]
+            X_val, y_val = X[val_start:], y[val_start:]
+        elif val_split >= len(X) - 2:
+            eff_purge = 0
+            eff_embargo = 0
             X_tr, y_tr, X_val, y_val = X, y, X, y
         else:
+            eff_purge = 0
+            eff_embargo = 0
             X_tr, y_tr = X[:val_split], y[:val_split]
             X_val, y_val = X[val_split:], y[val_split:]
 
@@ -308,6 +347,8 @@ class LightGBMSignalModel:
         val_probs = self._predict_batch(X_val)
         tr_acc = float(np.mean((tr_probs >= 0.5).astype(np.int32) == y_tr))
         val_acc = float(np.mean((val_probs >= 0.5).astype(np.int32) == y_val))
+        clipped = np.clip(val_probs, 1e-7, 1.0 - 1e-7)
+        val_ll = float(-np.mean(y_val * np.log(clipped) + (1 - y_val) * np.log(1 - clipped)))
         return ModelTrainingReport(
             samples=len(y),
             positive_rate=float(np.mean(y)),
@@ -315,6 +356,9 @@ class LightGBMSignalModel:
             val_accuracy=val_acc,
             device_used=self._device_used,
             feature_names=self.feature_names,
+            val_logloss=val_ll,
+            purge_bars=eff_purge,
+            embargo_bars=eff_embargo,
         )
 
     def _predict_batch(self, X: np.ndarray) -> np.ndarray:
@@ -349,9 +393,34 @@ class LightGBMSignalModel:
         vec = np.asarray([[float(merged[k]) for k in self.feature_names]], dtype=np.float64)
         return float(self._predict_batch(vec)[0])
 
-    def save(self, path: str | Path) -> None:
+    def save(
+        self,
+        path: str | Path,
+        *,
+        symbol: str = "UNKNOWN",
+        timeframe: str = "1d",
+        train_start: str = "",
+        train_end: str = "",
+        dataset_hash: str = "",
+        val_accuracy: float = 0.0,
+        val_logloss: float = 0.0,
+    ) -> None:
         target = Path(path)
         target.parent.mkdir(parents=True, exist_ok=True)
+        meta = self.metadata or ModelMetadata(
+            model_version="2.0",
+            symbol=symbol.upper(),
+            timeframe=timeframe,
+            feature_names=self.feature_names,
+            train_start=train_start,
+            train_end=train_end,
+            dataset_hash=dataset_hash
+            or hashlib.sha256(str(self.feature_names).encode()).hexdigest()[:16],
+            val_accuracy=val_accuracy,
+            val_logloss=val_logloss,
+            created_at=datetime.now(UTC).isoformat(),
+        )
+        self.metadata = meta
         payload: dict[str, Any] = {
             "feature_names": self.feature_names,
             "n_estimators": self.n_estimators,
@@ -364,14 +433,26 @@ class LightGBMSignalModel:
             "device_used": self._device_used,
             "model": self._model,
             "xgb_model": self._xgb_model,
+            "metadata": meta,
         }
         with target.open("wb") as f:
             pickle.dump(payload, f)
 
     @classmethod
-    def load(cls, path: str | Path) -> "LightGBMSignalModel":
+    def load(
+        cls, path: str | Path, *, expected_timeframe: str | None = None
+    ) -> "LightGBMSignalModel":
         with Path(path).open("rb") as f:
             payload = pickle.load(f)
+        meta = payload.get("metadata")
+        if (
+            expected_timeframe is not None
+            and isinstance(meta, ModelMetadata)
+            and meta.timeframe != expected_timeframe
+        ):
+            raise ValueError(
+                f"Model timeframe mismatch: expected {expected_timeframe}, got {meta.timeframe}"
+            )
         instance = cls(
             feature_names=payload["feature_names"],
             n_estimators=payload.get("n_estimators", 250),
@@ -385,4 +466,5 @@ class LightGBMSignalModel:
         instance._model = payload.get("model")
         instance._xgb_model = payload.get("xgb_model")
         instance._device_used = payload.get("device_used", "cpu")
+        instance.metadata = meta if isinstance(meta, ModelMetadata) else None
         return instance
