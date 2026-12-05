@@ -21,3 +21,35 @@ class InvalidEventPriorityError(ValueError):
 
 class SequenceIdOverflowError(OverflowError):
     """Raised when the EventQueue sequence ID counter reaches the maximum unsigned 64-bit integer limit (2**64 - 1)."""
+
+
+class PublicationTokenError(RuntimeError):
+    """Base error for EventQueue publication token validation failures."""
+
+
+class UnknownPublicationTokenError(PublicationTokenError):
+    """Raised when a publication token is not registered in EventQueue."""
+
+
+class ForgedPublicationTokenError(PublicationTokenError):
+    """Raised when a token fails queue-owned object identity verification."""
+
+
+class StalePublicationTokenError(PublicationTokenError):
+    """Raised when a token's schedule generation or token epoch is stale."""
+
+
+class RepeatedPublicationTokenError(PublicationTokenError):
+    """Raised when a token has already been committed or discarded."""
+
+
+class CommissionCommitMismatchError(RuntimeError):
+    """Raised when committed commission differs from validated CommissionPreview."""
+
+
+class UnsupportedEventTypeError(TypeError):
+    """Raised when EngineCoordinator receives an unsupported event type."""
+
+
+class EngineHaltedError(RuntimeError):
+    """Raised when EngineCoordinator is permanently HALTED after a rollback/reset failure."""

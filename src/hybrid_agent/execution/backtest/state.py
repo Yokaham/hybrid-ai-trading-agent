@@ -25,6 +25,10 @@ from hybrid_agent.core.models import (
     Order,
     validate_utc_timestamp,
 )
+from hybrid_agent.execution.backtest.provenance import (
+    ExecutionProvenance,
+    ExecutionTimeBasis,
+)
 
 
 def _to_decimal(value: Decimal | float | str, name: str) -> Decimal:
@@ -77,6 +81,8 @@ class FillRecord:
     fee: Decimal = Decimal(0)
     commission_currency: str | None = None
     slippage: Decimal = Decimal(0)
+    execution_basis: ExecutionTimeBasis | None = None
+    provenance: ExecutionProvenance | None = None
 
     def __post_init__(self) -> None:
         if not self.fill_id or not isinstance(self.fill_id, str) or not self.fill_id.strip():
@@ -189,6 +195,7 @@ class OrderExecutionSnapshot:
     status: ExecutionStatus
     fills: tuple[FillRecord, ...]
     last_update_time: datetime
+    last_processing_time: datetime | None = None
     cancellation_timestamp: datetime | None = None
     cancellation_reason: str | None = None
 
@@ -297,6 +304,8 @@ class OrderExecutionState:
         self._fill_ids: set[str] = set()
         self._status = ExecutionStatus.ACTIVE
         self._last_update_time = sub_time
+        self._last_fill_time: datetime | None = None
+        self._last_processing_time: datetime | None = None
         self._cancellation_timestamp: datetime | None = None
         self._cancellation_reason: str | None = None
         self._cancelled_remainder: Decimal | None = None
@@ -411,7 +420,13 @@ class OrderExecutionState:
         """Whether the execution state has reached a terminal state (FILLED or CANCELLED)."""
         return self._status in (ExecutionStatus.FILLED, ExecutionStatus.CANCELLED)
 
-    def record_fill(self, fill: FillRecord, allow_late_fill: bool = False) -> None:
+    def record_fill(
+        self,
+        fill: FillRecord,
+        allow_late_fill: bool = False,
+        *,
+        processing_time: datetime | None = None,
+    ) -> None:
         """Atomically records an execution fill slice.
 
         Validates all preconditions before mutating state. If any validation fails,
@@ -444,13 +459,24 @@ class OrderExecutionState:
             raise ValueError(f"Duplicate fill_id '{fill.fill_id}' already recorded")
 
         fill_time = validate_utc_timestamp(fill.timestamp)
+        t_proc = (
+            validate_utc_timestamp(processing_time) if processing_time is not None else fill_time
+        )
         if fill_time < self._submission_time:
             raise ValueError(
                 f"Fill timestamp ({fill_time.isoformat()}) cannot be earlier than submission_time ({self._submission_time.isoformat()})"
             )
-        if fill_time < self._last_update_time:
+        if self._last_fill_time is not None and fill_time < self._last_fill_time:
             raise ValueError(
-                f"Fill timestamp ({fill_time.isoformat()}) cannot be earlier than previous update ({self._last_update_time.isoformat()})"
+                f"Fill timestamp ({fill_time.isoformat()}) cannot be earlier than previous update ({self._last_fill_time.isoformat()})"
+            )
+        if self._last_processing_time is not None and t_proc < self._last_processing_time:
+            raise ValueError(
+                f"Processing timestamp ({t_proc.isoformat()}) cannot be earlier than previous processing ({self._last_processing_time.isoformat()})"
+            )
+        if t_proc < fill_time:
+            raise ValueError(
+                f"Processing timestamp ({t_proc.isoformat()}) cannot precede fill timestamp ({fill_time.isoformat()})"
             )
 
         if fill.fill_price <= Decimal(0):
@@ -517,6 +543,8 @@ class OrderExecutionState:
         self._cumulative_fees = new_fees
         self._status = new_status
         self._last_update_time = fill_time
+        self._last_fill_time = fill_time
+        self._last_processing_time = t_proc
         if self._status == ExecutionStatus.CANCELLED and self._cancelled_remainder is not None:
             self._cancelled_remainder = max(
                 Decimal(0), self._cancelled_remainder - fill.fill_quantity
@@ -602,6 +630,57 @@ class OrderExecutionState:
             status=self._status,
             fills=tuple(self._fills),
             last_update_time=self._last_update_time,
+            last_processing_time=self._last_processing_time,
             cancellation_timestamp=self._cancellation_timestamp,
             cancellation_reason=self._cancellation_reason,
         )
+
+    @classmethod
+    def from_snapshot(
+        cls,
+        snap: OrderExecutionSnapshot,
+        instrument_spec: InstrumentSpecification | None = None,
+    ) -> "OrderExecutionState":
+        """Reconstruct a mutable OrderExecutionState from an OrderExecutionSnapshot."""
+        domain_order = Order.model_construct(
+            id=snap.order.id,
+            symbol=snap.order.symbol,
+            side=snap.order.side,
+            order_type=snap.order.order_type,
+            quantity=float(snap.order.quantity),
+            limit_price=float(snap.order.limit_price)
+            if snap.order.limit_price is not None
+            else None,
+            stop_loss_price=(
+                float(snap.order.stop_loss_price)
+                if snap.order.stop_loss_price is not None
+                else None
+            ),
+            take_profit_price=(
+                float(snap.order.take_profit_price)
+                if snap.order.take_profit_price is not None
+                else None
+            ),
+            status=snap.order.status,
+            created_at=snap.order.created_at,
+            updated_at=snap.order.updated_at,
+        )
+        state = cls(
+            order=domain_order,
+            submission_time=snap.submission_time,
+            instrument_spec=instrument_spec,
+        )
+        state._filled_quantity = snap.filled_quantity
+        state._average_fill_price = snap.average_fill_price
+        state._cumulative_fees = dict(snap.cumulative_fees)
+        state._fills = list(snap.fills)
+        state._fill_ids = {f.fill_id for f in snap.fills}
+        state._status = snap.status
+        state._last_update_time = snap.last_update_time
+        state._last_fill_time = snap.fills[-1].timestamp if snap.fills else None
+        state._last_processing_time = snap.last_processing_time
+        state._cancellation_timestamp = snap.cancellation_timestamp
+        state._cancellation_reason = snap.cancellation_reason
+        if snap.status == ExecutionStatus.CANCELLED:
+            state._cancelled_remainder = snap.cancelled_quantity
+        return state

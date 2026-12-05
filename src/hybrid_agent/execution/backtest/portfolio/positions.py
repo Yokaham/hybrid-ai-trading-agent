@@ -115,6 +115,54 @@ class _PositionRecord:
 
 
 @dataclass(frozen=True)
+class PositionRecordSnapshot:
+    """Deeply immutable snapshot of a _PositionRecord for transactional rollback."""
+
+    symbol: str
+    side: OrderSide
+    quantity: Decimal
+    average_entry_price: Decimal
+    current_price: Decimal
+    accounting_classification: AccountingClassification
+    contract_size: Decimal
+    quote_currency: str
+    profit_currency: str
+    last_updated: datetime | None
+    realized_pnl: Decimal
+
+    @classmethod
+    def from_record(cls, rec: _PositionRecord) -> "PositionRecordSnapshot":
+        return cls(
+            symbol=rec.symbol,
+            side=rec.side,
+            quantity=rec.quantity,
+            average_entry_price=rec.average_entry_price,
+            current_price=rec.current_price,
+            accounting_classification=rec.accounting_classification,
+            contract_size=rec.contract_size,
+            quote_currency=rec.quote_currency,
+            profit_currency=rec.profit_currency,
+            last_updated=rec.last_updated,
+            realized_pnl=rec.realized_pnl,
+        )
+
+    def to_record(self) -> _PositionRecord:
+        return _PositionRecord(
+            symbol=self.symbol,
+            side=self.side,
+            quantity=self.quantity,
+            average_entry_price=self.average_entry_price,
+            current_price=self.current_price,
+            accounting_classification=self.accounting_classification,
+            contract_size=self.contract_size,
+            quote_currency=self.quote_currency,
+            profit_currency=self.profit_currency,
+            last_updated=self.last_updated,
+            realized_pnl=self.realized_pnl,
+        )
+
+
+@dataclass(frozen=True)
 class PositionFillResult:
     """Outcome of applying an executed fill to position inventory."""
 

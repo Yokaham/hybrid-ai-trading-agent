@@ -1,5 +1,6 @@
 """Event definitions and priority hierarchy for the backtesting engine."""
 
+from collections.abc import Mapping
 from datetime import datetime
 from enum import IntEnum
 from typing import Any
@@ -8,12 +9,12 @@ from pydantic import Field, model_validator
 
 from hybrid_agent.core.events import BaseEvent
 from hybrid_agent.core.models import Bar, Order, Position, validate_utc_timestamp
+from hybrid_agent.execution.backtest.provenance import OpeningMarketObservation
 
 
 class EventPriority(IntEnum):
     """Deterministic intra-timestamp event dispatch priority (1=highest, 8=lowest).
 
-    As established in the accepted Milestone 3B architecture specification:
     1: MarketBarClosedEvent - completed bar arrives at or after T_end
     2: Strategy evaluation - strategy receives closed bar
     3: Order proposal and risk approval - candidate orders evaluated by risk firewall
@@ -35,12 +36,7 @@ class EventPriority(IntEnum):
 
 
 class MarketBarClosedEvent(BaseEvent, frozen=True):
-    """Event emitted when a historical bar completes and becomes available for strategy consumption.
-
-    Invariant:
-        The event's availability timestamp must be strictly greater than or equal to
-        the bar's end_time (T_avail >= T_end). A bar is never available before its close.
-    """
+    """Event emitted when a historical bar completes and becomes available (Priority 1)."""
 
     bar: Bar
 
@@ -54,30 +50,80 @@ class MarketBarClosedEvent(BaseEvent, frozen=True):
         return self
 
 
-class MarketBarOpenedEvent(BaseEvent, frozen=True):
-    """Event emitted at the opening timestamp of a new historical bar.
+class StrategyEvaluationEvent(BaseEvent, frozen=True):
+    """Event triggering strategy evaluation on closed-bar features (Priority 2)."""
 
-    Invariant:
-        The event's timestamp must correspond exactly to the bar's start_time.
-    """
-
+    symbol: str
     bar: Bar
+    features: Mapping[str, Any]
+
+
+class OrderProposalEvent(BaseEvent, frozen=True):
+    """Event submitting a strategy-proposed order to RiskEngine (Priority 3)."""
+
+    order: Order
+    reference_price: float = Field(gt=0.0)
+
+
+class OrderApprovedEvent(BaseEvent, frozen=True):
+    """Event carrying a risk-approved order for reservation and submission (Priority 4)."""
+
+    order: Order
+    reference_price: float = Field(gt=0.0)
+
+
+class OrderRejectedEvent(BaseEvent, frozen=True):
+    """Diagnostic event emitted when RiskEngine or reservation rejects an order."""
+
+    order: Order
+    reason: str
+
+
+class OrderCancelRequestEvent(BaseEvent, frozen=True):
+    """Event requesting cancellation of an active resting order (Priority 4)."""
+
+    order_id: str
+    reason: str = "Cancelled by strategy/coordinator"
+
+
+class MarketBarOpenedEvent(BaseEvent, frozen=True):
+    """Event emitted when an opening-bar observation becomes available (Priority 5)."""
+
+    observation: OpeningMarketObservation
 
     @model_validator(mode="after")
     def validate_bar_opening(self) -> "MarketBarOpenedEvent":
-        if self.timestamp != self.bar.start_time:
+        if self.timestamp != self.observation.availability_time:
             raise ValueError(
                 f"Temporal boundary mismatch: MarketBarOpenedEvent timestamp ({self.timestamp.isoformat()}) "
-                f"must match bar.start_time ({self.bar.start_time.isoformat()})"
+                f"must match observation.availability_time ({self.observation.availability_time.isoformat()})"
             )
         return self
 
 
-class OrderSubmittedEvent(BaseEvent, frozen=True):
-    """Event emitted when an approved order is submitted to the OrderManager.
+class OrderMatchingTriggerEvent(BaseEvent, frozen=True):
+    """Event triggering non-mutating FillEngine staging at Priority 6."""
 
-    Records the explicit submission timestamp to guarantee T_execution >= T_submission.
-    """
+    symbol: str
+    market_event_id: str
+
+
+class StagedMatchingCompletedEvent(BaseEvent, frozen=True):
+    """Event triggering atomic Priority 7 commit of a MatchingStagingSession."""
+
+    session_id: str
+    market_event_id: str
+
+
+class PortfolioMarkTriggerEvent(BaseEvent, frozen=True):
+    """Event triggering Priority 8 portfolio mark-to-market."""
+
+    symbol: str
+    mark_price: float = Field(gt=0.0)
+
+
+class OrderSubmittedEvent(BaseEvent, frozen=True):
+    """Event emitted when an approved order is submitted to the OrderManager."""
 
     order: Order
     submission_time: datetime = Field(default=...)

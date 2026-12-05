@@ -8,8 +8,10 @@ Provides:
 """
 
 import math
+from dataclasses import dataclass
 from decimal import Decimal
 from enum import Enum
+from types import MappingProxyType
 from typing import Any
 
 from hybrid_agent.core.constants import OrderSide
@@ -20,6 +22,27 @@ from hybrid_agent.execution.backtest.execution_models import (
 )
 
 UNBOUNDED_LIQUIDITY_CEILING = Decimal(1000000000)
+
+
+@dataclass(frozen=True)
+class StagedLiquidityUsage:
+    """Immutable staged liquidity consumption record for Priority 6 -> Priority 7 commit."""
+
+    market_event_id: str
+    symbol: str
+    side: OrderSide | None
+    quantity: Decimal
+    is_quote: bool
+    staged_model_generation: int
+
+
+@dataclass(frozen=True)
+class LiquidityRollbackSnapshot:
+    """Deeply immutable rollback snapshot of DefaultLiquidityModel state."""
+
+    state_generation: int
+    consumed_quote_liquidity: MappingProxyType[tuple[str, str, OrderSide], Decimal]
+    consumed_bar_liquidity: MappingProxyType[tuple[str, str], Decimal]
 
 
 def _to_decimal(val: Decimal | float | str, name: str) -> Decimal:
@@ -108,6 +131,58 @@ class DefaultLiquidityModel(LiquidityModel):
         self._consumed_quote_liquidity: dict[tuple[str, str, OrderSide], Decimal] = {}
         # (market_event_id, symbol) -> consumed_quantity
         self._consumed_bar_liquidity: dict[tuple[str, str], Decimal] = {}
+        self._state_generation: int = 0
+
+    @property
+    def state_generation(self) -> int:
+        return self._state_generation
+
+    def preview_quote_liquidity(
+        self,
+        quote: Quote | Tick,
+        side: OrderSide,
+        market_event_id: str,
+        staged_consumed: Decimal = Decimal(0),
+    ) -> tuple[Decimal, tuple[str, ...]]:
+        remaining, diags = self.get_available_quote_liquidity(quote, side, market_event_id)
+        return max(Decimal(0), remaining - staged_consumed), diags
+
+    def preview_bar_liquidity(
+        self,
+        bar: Bar,
+        market_event_id: str,
+        staged_consumed: Decimal = Decimal(0),
+    ) -> tuple[Decimal, tuple[str, ...]]:
+        remaining, diags = self.get_available_bar_liquidity(bar, market_event_id)
+        return max(Decimal(0), remaining - staged_consumed), diags
+
+    def commit_liquidity_usage(self, usage: StagedLiquidityUsage) -> None:
+        if usage.staged_model_generation != self._state_generation:
+            raise InvalidModelConfigurationError(
+                f"Liquidity state generation mismatch: expected {usage.staged_model_generation}, "
+                f"actual {self._state_generation}"
+            )
+        if usage.is_quote:
+            if usage.side is None:
+                raise InvalidModelConfigurationError("Quote liquidity usage requires OrderSide")
+            self.consume_quote_liquidity(
+                usage.market_event_id, usage.symbol, usage.side, usage.quantity
+            )
+        else:
+            self.consume_bar_liquidity(usage.market_event_id, usage.symbol, usage.quantity)
+        self._state_generation += 1
+
+    def snapshot_state(self) -> LiquidityRollbackSnapshot:
+        return LiquidityRollbackSnapshot(
+            state_generation=self._state_generation,
+            consumed_quote_liquidity=MappingProxyType(dict(self._consumed_quote_liquidity)),
+            consumed_bar_liquidity=MappingProxyType(dict(self._consumed_bar_liquidity)),
+        )
+
+    def restore_state(self, snapshot: LiquidityRollbackSnapshot) -> None:
+        self._state_generation = snapshot.state_generation
+        self._consumed_quote_liquidity = dict(snapshot.consumed_quote_liquidity)
+        self._consumed_bar_liquidity = dict(snapshot.consumed_bar_liquidity)
 
     @property
     def max_volume_participation(self) -> Decimal:
@@ -269,3 +344,4 @@ class DefaultLiquidityModel(LiquidityModel):
         """Resets all consumed quote and bar liquidity state for a new simulation."""
         self._consumed_quote_liquidity.clear()
         self._consumed_bar_liquidity.clear()
+        self._state_generation = 0

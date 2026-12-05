@@ -11,6 +11,7 @@ Provides:
 
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from datetime import datetime
 from decimal import Decimal
 from enum import Enum
 from typing import Any, Protocol, runtime_checkable
@@ -27,6 +28,27 @@ from hybrid_agent.execution.backtest.events import (
     OrderFilledEvent,
     OrderPartiallyFilledEvent,
 )
+from hybrid_agent.execution.backtest.provenance import (
+    ExecutionProvenance,
+    ExecutionTimeBasis,
+)
+
+__all__ = [
+    "CommissionConflictError",
+    "CommissionModel",
+    "DuplicateMarketEventError",
+    "ExecutionProvenance",
+    "ExecutionTimeBasis",
+    "FillCandidate",
+    "FillEngineError",
+    "InvalidModelConfigurationError",
+    "LiquidityExhaustedError",
+    "LiquidityModel",
+    "LiquiditySide",
+    "SlippageModel",
+    "SpreadModel",
+    "UnsupportedOrderTypeError",
+]
 from hybrid_agent.execution.backtest.state import FillRecord, OrderSnapshot
 
 
@@ -56,13 +78,6 @@ class LiquiditySide(str, Enum):
     MAKER = "MAKER"
     TAKER = "TAKER"
     UNKNOWN = "UNKNOWN"
-
-
-class ExecutionProvenance(str, Enum):
-    """Execution origin classification indicating matching evidence source."""
-
-    REAL_QUOTE = "REAL_QUOTE"
-    SYNTHETIC_BAR = "SYNTHETIC_BAR"
 
 
 @dataclass(frozen=True)
@@ -160,7 +175,9 @@ class FillCandidate:
             updated_at=self.order_snapshot.updated_at,
         )
 
-    def to_portfolio_event(self) -> OrderFilledEvent | OrderPartiallyFilledEvent:
+    def to_portfolio_event(
+        self, processing_time: datetime | None = None
+    ) -> OrderFilledEvent | OrderPartiallyFilledEvent:
         """Adapts the canonical fill result directly to the existing Portfolio event interface.
 
         Derives all fields directly from the canonical FillRecord and OrderSnapshot without
@@ -171,7 +188,7 @@ class FillCandidate:
         quantity_float = float(self.fill_record.fill_quantity)
         fee_float = float(self.fill_record.fee)
         slippage_float = float(self.fill_record.slippage)
-        ts = self.fill_record.timestamp
+        ts = processing_time if processing_time is not None else self.fill_record.timestamp
 
         if self.is_complete:
             return OrderFilledEvent(

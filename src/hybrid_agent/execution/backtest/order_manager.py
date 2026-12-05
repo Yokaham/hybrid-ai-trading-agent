@@ -1,7 +1,9 @@
 """Core OrderManager for backtesting order lifecycle, state tracking, and registration."""
 
+from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
+from types import MappingProxyType
 
 from hybrid_agent.core.constants import (
     ALLOWED_ORDER_TRANSITIONS,
@@ -77,6 +79,8 @@ class OrderManager:
         self._bracket_sequence: list[str] = []
         self._order_to_bracket_id: dict[str, str] = {}
         self._order_roles: dict[str, BracketOrderRole] = {}
+        self._last_fill_time: datetime | None = None
+        self._last_processing_time: datetime | None = None
 
     def register_instrument(self, spec: InstrumentSpecification) -> None:
         """Registers an immutable instrument specification for order validation.
@@ -695,6 +699,8 @@ class OrderManager:
         fill: FillRecord,
         allow_late_fill: bool = False,
         ignore_duplicate: bool = False,
+        *,
+        processing_time: datetime | None = None,
     ) -> OrderExecutionSnapshot:
         """Records an execution fill against the owning order atomically.
 
@@ -730,6 +736,23 @@ class OrderManager:
 
         if fill.order_id not in self._orders:
             raise OrderNotFoundError(f"Order '{fill.order_id}' not found in registry")
+
+        fill_time = validate_utc_timestamp(fill.timestamp)
+        t_proc = (
+            validate_utc_timestamp(processing_time) if processing_time is not None else fill_time
+        )
+        if self._last_fill_time is not None and fill_time < self._last_fill_time:
+            raise ValueError(
+                f"Fill timestamp ({fill_time.isoformat()}) cannot precede OrderManager._last_fill_time ({self._last_fill_time.isoformat()})"
+            )
+        if self._last_processing_time is not None and t_proc < self._last_processing_time:
+            raise ValueError(
+                f"Processing timestamp ({t_proc.isoformat()}) cannot precede OrderManager._last_processing_time ({self._last_processing_time.isoformat()})"
+            )
+        if t_proc < fill_time:
+            raise ValueError(
+                f"Processing timestamp ({t_proc.isoformat()}) cannot precede fill timestamp ({fill_time.isoformat()})"
+            )
 
         # Resolve bracket association and role
         bracket_id = self._order_to_bracket_id.get(fill.order_id)
@@ -785,7 +808,7 @@ class OrderManager:
                 )
 
         # Delegate execution state calculations and validations atomically.
-        state.record_fill(fill, allow_late_fill=allow_late_fill)
+        state.record_fill(fill, allow_late_fill=allow_late_fill, processing_time=t_proc)
 
         # Commit fill index
         self._fill_to_order_id[fill.fill_id] = fill.order_id
@@ -867,6 +890,8 @@ class OrderManager:
                     timestamp=fill.timestamp,
                 )
 
+        self._last_fill_time = fill_time
+        self._last_processing_time = t_proc
         return state.to_snapshot()
 
     def cancel_order(
@@ -1152,3 +1177,75 @@ class OrderManager:
     def total_bracket_count(self) -> int:
         """Count of all brackets registered in the manager's lifetime."""
         return len(self._brackets)
+
+    def snapshot_state(self) -> "OrderManagerRollbackSnapshot":
+        """Capture a deeply immutable rollback snapshot of OrderManager state."""
+        return OrderManagerRollbackSnapshot(
+            orders=MappingProxyType({oid: st.to_snapshot() for oid, st in self._orders.items()}),
+            order_sequence=tuple(self._order_sequence),
+            registration_seq=MappingProxyType(dict(self._registration_seq)),
+            seq_counter=self._seq_counter,
+            active_order_ids=frozenset(self._active_order_ids),
+            fill_to_order_id=MappingProxyType(dict(self._fill_to_order_id)),
+            brackets=MappingProxyType(
+                {bid: br.to_snapshot() for bid, br in self._brackets.items()}
+            ),
+            bracket_sequence=tuple(self._bracket_sequence),
+            order_to_bracket_id=MappingProxyType(dict(self._order_to_bracket_id)),
+            order_roles=MappingProxyType(dict(self._order_roles)),
+            last_fill_time=self._last_fill_time,
+            last_processing_time=self._last_processing_time,
+        )
+
+    def restore_state(self, snapshot: "OrderManagerRollbackSnapshot") -> None:
+        """Restore OrderManager state from an OrderManagerRollbackSnapshot."""
+        self._orders = {
+            oid: OrderExecutionState.from_snapshot(
+                snap, instrument_spec=self._instrument_specs.get(snap.order.symbol)
+            )
+            for oid, snap in snapshot.orders.items()
+        }
+        self._order_sequence = list(snapshot.order_sequence)
+        self._registration_seq = dict(snapshot.registration_seq)
+        self._seq_counter = snapshot.seq_counter
+        self._active_order_ids = set(snapshot.active_order_ids)
+        self._fill_to_order_id = dict(snapshot.fill_to_order_id)
+        self._brackets = {bid: Bracket.from_snapshot(bs) for bid, bs in snapshot.brackets.items()}
+        self._bracket_sequence = list(snapshot.bracket_sequence)
+        self._order_to_bracket_id = dict(snapshot.order_to_bracket_id)
+        self._order_roles = dict(snapshot.order_roles)
+        self._last_fill_time = snapshot.last_fill_time
+        self._last_processing_time = snapshot.last_processing_time
+
+    def reset(self) -> None:
+        """Reset all run-specific order and bracket state while preserving instrument specs."""
+        self._orders.clear()
+        self._order_sequence.clear()
+        self._registration_seq.clear()
+        self._seq_counter = 0
+        self._active_order_ids.clear()
+        self._fill_to_order_id.clear()
+        self._brackets.clear()
+        self._bracket_sequence.clear()
+        self._order_to_bracket_id.clear()
+        self._order_roles.clear()
+        self._last_fill_time = None
+        self._last_processing_time = None
+
+
+@dataclass(frozen=True)
+class OrderManagerRollbackSnapshot:
+    """Deeply immutable rollback snapshot of OrderManager state."""
+
+    orders: MappingProxyType[str, OrderExecutionSnapshot]
+    order_sequence: tuple[str, ...]
+    registration_seq: MappingProxyType[str, int]
+    seq_counter: int
+    active_order_ids: frozenset[str]
+    fill_to_order_id: MappingProxyType[str, str]
+    brackets: MappingProxyType[str, BracketSnapshot]
+    bracket_sequence: tuple[str, ...]
+    order_to_bracket_id: MappingProxyType[str, str]
+    order_roles: MappingProxyType[str, BracketOrderRole]
+    last_fill_time: datetime | None
+    last_processing_time: datetime | None

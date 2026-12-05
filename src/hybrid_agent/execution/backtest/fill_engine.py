@@ -17,9 +17,14 @@ Bar Execution Timestamp Convention:
 
 import dataclasses
 import math
+import uuid
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from datetime import datetime
 from decimal import Decimal
+from enum import Enum
+from types import MappingProxyType
 from typing import Any
 
 from hybrid_agent.core.constants import OrderSide, OrderType
@@ -29,9 +34,15 @@ from hybrid_agent.core.models import (
     InstrumentSpecification,
     Quote,
     Tick,
+    Timeframe,
+    VolumeType,
     validate_utc_timestamp,
 )
-from hybrid_agent.execution.backtest.commission import ZeroCommissionModel
+from hybrid_agent.execution.backtest.commission import (
+    CommissionPreview,
+    TransactionalCommissionModel,
+    ZeroCommissionModel,
+)
 from hybrid_agent.execution.backtest.execution_models import (
     CommissionModel,
     DuplicateMarketEventError,
@@ -45,7 +56,57 @@ from hybrid_agent.execution.backtest.execution_models import (
     SpreadModel,
     UnsupportedOrderTypeError,
 )
-from hybrid_agent.execution.backtest.liquidity import DefaultLiquidityModel
+from hybrid_agent.execution.backtest.liquidity import (
+    DefaultLiquidityModel,
+    StagedLiquidityUsage,
+)
+from hybrid_agent.execution.backtest.provenance import (
+    ExecutionTimeBasis,
+    OpeningMarketObservation,
+)
+
+
+class SessionStatus(str, Enum):
+    """Lifecycle status of a MatchingStagingSession."""
+
+    STAGED = "STAGED"
+    COMMITTING = "COMMITTING"
+    COMMITTED = "COMMITTED"
+    DISCARDED = "DISCARDED"
+    FAILED = "FAILED"
+
+
+@dataclass(frozen=True)
+class MatchingStagingSession:
+    """Immutable Priority 6 -> Priority 7 staging session with zero pre-commit mutations."""
+
+    run_id: str
+    session_id: str
+    market_event_id: str
+    observation_fingerprint: tuple[Any, ...]
+    market_time: datetime
+    availability_time: datetime
+    candidates: tuple[FillCandidate, ...]
+    ordered_commission_previews: tuple[CommissionPreview, ...]
+    staged_liquidity_usages: tuple[StagedLiquidityUsage, ...]
+    instrument_spec_fingerprints: Mapping[str, tuple[Any, ...]]
+    expected_commission_base_gen: int
+    expected_liquidity_base_gen: int
+    expected_queue_reset_epoch: int
+    expected_reconciliation_seq_id: int | None
+    status: SessionStatus = SessionStatus.STAGED
+
+
+@dataclass(frozen=True)
+class FillEngineRollbackSnapshot:
+    """Deeply immutable rollback snapshot of FillEngine state."""
+
+    event_fill_counts: MappingProxyType[str, int]
+    event_id_to_fingerprint: MappingProxyType[str, tuple[Any, ...]]
+    fingerprint_to_event_id: MappingProxyType[tuple[Any, ...], str]
+    processed_events: MappingProxyType[str, tuple[FillCandidate, ...]]
+
+
 from hybrid_agent.execution.backtest.slippage import (
     ZeroSlippageModel,
     round_to_tick,
@@ -198,6 +259,267 @@ class FillEngine:
         self._event_id_to_fingerprint = dict(snapshot[1])
         self._fingerprint_to_event_id = dict(snapshot[2])
         self._processed_events = {k: list(v) for k, v in snapshot[3].items()}
+
+    def snapshot_state(self) -> FillEngineRollbackSnapshot:
+        """Capture a deeply immutable rollback snapshot of FillEngine state."""
+        return FillEngineRollbackSnapshot(
+            event_fill_counts=MappingProxyType(dict(self._event_fill_counts)),
+            event_id_to_fingerprint=MappingProxyType(dict(self._event_id_to_fingerprint)),
+            fingerprint_to_event_id=MappingProxyType(dict(self._fingerprint_to_event_id)),
+            processed_events=MappingProxyType(
+                {k: tuple(v) for k, v in self._processed_events.items()}
+            ),
+        )
+
+    def restore_state(self, snapshot: FillEngineRollbackSnapshot) -> None:
+        """Restore FillEngine state from a FillEngineRollbackSnapshot."""
+        self._event_fill_counts = dict(snapshot.event_fill_counts)
+        self._event_id_to_fingerprint = dict(snapshot.event_id_to_fingerprint)
+        self._fingerprint_to_event_id = dict(snapshot.fingerprint_to_event_id)
+        self._processed_events = {k: list(v) for k, v in snapshot.processed_events.items()}
+
+    def _build_staging_session(
+        self,
+        *,
+        run_id: str,
+        market_event_id: str,
+        fp: tuple[Any, ...],
+        market_time: datetime,
+        availability_time: datetime,
+        candidates: list[FillCandidate],
+        is_quote: bool,
+        expected_queue_reset_epoch: int,
+    ) -> MatchingStagingSession:
+        session_id = uuid.uuid4().hex
+        comm_base_gen = (
+            self._commission_model.state_generation
+            if isinstance(self._commission_model, TransactionalCommissionModel)
+            else 0
+        )
+        liq_base_gen = (
+            self._liquidity_model.state_generation
+            if isinstance(self._liquidity_model, DefaultLiquidityModel)
+            else 0
+        )
+
+        previews: list[CommissionPreview] = []
+        liq_usages: list[StagedLiquidityUsage] = []
+        spec_fps: dict[str, tuple[Any, ...]] = {}
+        staged_comm_state: dict[str, Any] = {}
+        if isinstance(self._commission_model, TransactionalCommissionModel):
+            self._commission_model.begin_transaction(session_id)
+
+        try:
+            prev_fill_id: str | None = None
+            for ordinal, cand in enumerate(candidates):
+                spec = self._instrument_specs.get(cand.symbol.upper())
+                if spec is not None:
+                    spec_fps[cand.symbol.upper()] = (
+                        spec.symbol,
+                        str(spec.tick_size),
+                        str(spec.contract_size),
+                        spec.profit_currency,
+                        spec.quote_currency,
+                    )
+                if isinstance(self._commission_model, TransactionalCommissionModel):
+                    prev = self._commission_model.preview_commission(
+                        session_id=session_id,
+                        order=cand.order_snapshot,
+                        fill_price=cand.fill_price,
+                        fill_quantity=cand.fill_quantity,
+                        spec=spec,
+                        fill_id=cand.fill_id,
+                        commit_ordinal=ordinal,
+                        preceding_fill_id=prev_fill_id,
+                        staged_state=staged_comm_state,
+                    )
+                    previews.append(prev)
+                prev_fill_id = cand.fill_id
+                liq_usages.append(
+                    StagedLiquidityUsage(
+                        market_event_id=market_event_id,
+                        symbol=cand.symbol.upper(),
+                        side=cand.side if is_quote else None,
+                        quantity=cand.fill_quantity,
+                        is_quote=is_quote,
+                        staged_model_generation=liq_base_gen + ordinal,
+                    )
+                )
+        finally:
+            if isinstance(self._commission_model, TransactionalCommissionModel):
+                self._commission_model.end_transaction(session_id)
+
+        return MatchingStagingSession(
+            run_id=run_id,
+            session_id=session_id,
+            market_event_id=market_event_id,
+            observation_fingerprint=fp,
+            market_time=market_time,
+            availability_time=availability_time,
+            candidates=tuple(candidates),
+            ordered_commission_previews=tuple(previews),
+            staged_liquidity_usages=tuple(liq_usages),
+            instrument_spec_fingerprints=MappingProxyType(spec_fps),
+            expected_commission_base_gen=comm_base_gen,
+            expected_liquidity_base_gen=liq_base_gen,
+            expected_queue_reset_epoch=expected_queue_reset_epoch,
+            expected_reconciliation_seq_id=None,
+            status=SessionStatus.STAGED,
+        )
+
+    def stage_quote(
+        self,
+        quote: Quote | Tick,
+        active_orders: Sequence[OrderExecutionSnapshot],
+        market_event_id: str,
+        *,
+        run_id: str = "default",
+        availability_time: datetime | None = None,
+        expected_queue_reset_epoch: int = 0,
+    ) -> MatchingStagingSession:
+        """Non-mutating Priority 6 quote staging returning a MatchingStagingSession."""
+        engine_snap = self._snapshot_state()
+        liq_snap = self._liquidity_model.snapshot()
+        comm_snap = self._commission_model.snapshot()
+        t_market = validate_utc_timestamp(quote.timestamp)
+        t_avail = (
+            validate_utc_timestamp(availability_time) if availability_time is not None else t_market
+        )
+        try:
+            candidates = self.match_quote(
+                quote=quote, active_orders=active_orders, market_event_id=market_event_id
+            )
+            fp = self._event_id_to_fingerprint[market_event_id]
+        finally:
+            self._restore_state(engine_snap)
+            self._liquidity_model.restore(liq_snap)
+            self._commission_model.restore(comm_snap)
+
+        return self._build_staging_session(
+            run_id=run_id,
+            market_event_id=market_event_id,
+            fp=fp,
+            market_time=t_market,
+            availability_time=t_avail,
+            candidates=candidates,
+            is_quote=True,
+            expected_queue_reset_epoch=expected_queue_reset_epoch,
+        )
+
+    def stage_bar(
+        self,
+        bar: Bar,
+        active_orders: Sequence[OrderExecutionSnapshot],
+        market_event_id: str,
+        *,
+        bracket_membership: Mapping[str, str] | None = None,
+        run_id: str = "default",
+        availability_time: datetime | None = None,
+        expected_queue_reset_epoch: int = 0,
+    ) -> MatchingStagingSession:
+        """Non-mutating Priority 6 bar staging returning a MatchingStagingSession."""
+        engine_snap = self._snapshot_state()
+        liq_snap = self._liquidity_model.snapshot()
+        comm_snap = self._commission_model.snapshot()
+        t_market = validate_utc_timestamp(bar.start_time)
+        t_avail = (
+            validate_utc_timestamp(availability_time) if availability_time is not None else t_market
+        )
+        try:
+            candidates = self.match_bar(
+                bar=bar,
+                active_orders=active_orders,
+                market_event_id=market_event_id,
+                bracket_membership=bracket_membership,
+            )
+            fp = self._event_id_to_fingerprint[market_event_id]
+        finally:
+            self._restore_state(engine_snap)
+            self._liquidity_model.restore(liq_snap)
+            self._commission_model.restore(comm_snap)
+
+        return self._build_staging_session(
+            run_id=run_id,
+            market_event_id=market_event_id,
+            fp=fp,
+            market_time=t_market,
+            availability_time=t_avail,
+            candidates=candidates,
+            is_quote=False,
+            expected_queue_reset_epoch=expected_queue_reset_epoch,
+        )
+
+    def stage_opening_observation(
+        self,
+        observation: OpeningMarketObservation,
+        active_orders: Sequence[OrderExecutionSnapshot],
+        *,
+        run_id: str = "default",
+        expected_queue_reset_epoch: int = 0,
+    ) -> MatchingStagingSession:
+        """Non-mutating Priority 6 opening-only staging using OpeningMarketObservation."""
+        if observation.opening_quote is not None:
+            return self.stage_quote(
+                observation.opening_quote,
+                active_orders,
+                observation.market_event_id,
+                run_id=run_id,
+                availability_time=observation.availability_time,
+                expected_queue_reset_epoch=expected_queue_reset_epoch,
+            )
+
+        prior = observation.prior_volume_evidence
+        vol = float(prior.volume) if prior is not None else 0.0
+        vol_type = prior.volume_type if prior is not None else VolumeType.UNAVAILABLE
+        tf = prior.timeframe if prior is not None else Timeframe.M1
+        synthetic_open_bar = Bar(
+            symbol=observation.symbol,
+            start_time=observation.market_time,
+            end_time=observation.market_time + tf.timedelta,
+            open=float(observation.open_price),
+            high=float(observation.open_price),
+            low=float(observation.open_price),
+            close=float(observation.open_price),
+            volume=vol,
+            volume_type=vol_type,
+            timeframe=tf,
+            provenance=observation.provenance,
+        )
+        session = self.stage_bar(
+            synthetic_open_bar,
+            active_orders,
+            observation.market_event_id,
+            run_id=run_id,
+            availability_time=observation.availability_time,
+            expected_queue_reset_epoch=expected_queue_reset_epoch,
+        )
+        # Ensure opening fills carry BAR_OPEN_TIME execution basis
+        updated_cands: list[FillCandidate] = []
+        for cand in session.candidates:
+            rec = dataclasses.replace(
+                cand.fill_record,
+                execution_basis=ExecutionTimeBasis.BAR_OPEN_TIME,
+                provenance=ExecutionProvenance.SYNTHETIC_BAR,
+            )
+            updated_cands.append(dataclasses.replace(cand, fill_record=rec))
+        return dataclasses.replace(session, candidates=tuple(updated_cands))
+
+    def commit_staged_session(self, session: MatchingStagingSession) -> None:
+        """Commit FillEngine event-tracking registries for a Priority 7 session."""
+        mid = session.market_event_id
+        fp = session.observation_fingerprint
+        if mid in self._event_id_to_fingerprint and self._event_id_to_fingerprint[mid] != fp:
+            raise DuplicateMarketEventError(
+                f"Conflicting duplicate market_event_id '{mid}' during commit"
+            )
+        if fp in self._fingerprint_to_event_id and self._fingerprint_to_event_id[fp] != mid:
+            raise DuplicateMarketEventError(
+                f"Conflicting duplicate observation fingerprint for '{mid}' during commit"
+            )
+        self._event_fill_counts[mid] = len(session.candidates)
+        self._event_id_to_fingerprint[mid] = fp
+        self._fingerprint_to_event_id[fp] = mid
+        self._processed_events[mid] = list(session.candidates)
 
     @staticmethod
     def _extract_provider_sequence(provenance: DataProvenance | None) -> tuple[str, str] | None:

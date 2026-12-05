@@ -155,6 +155,30 @@ class Bracket:
         self.created_at = created_at
         self.updated_at = created_at
 
+    @classmethod
+    def from_snapshot(cls, bs: BracketSnapshot) -> "Bracket":
+        """Reconstruct a mutable Bracket from an immutable BracketSnapshot."""
+        b = cls(
+            bracket_id=bs.bracket_id,
+            parent_order_id=bs.parent_order_id,
+            symbol=bs.symbol,
+            entry_side=bs.entry_side,
+            stop_loss_price=bs.stop_loss_price,
+            take_profit_price=bs.take_profit_price,
+            created_at=bs.created_at,
+        )
+        b.allocated_quantity = bs.allocated_quantity
+        b.closed_quantity = bs.closed_quantity
+        b.active_stop_loss_order_id = bs.active_stop_loss_order_id
+        b.active_take_profit_order_id = bs.active_take_profit_order_id
+        b.stop_loss_order_ids = list(bs.stop_loss_order_ids)
+        b.take_profit_order_ids = list(bs.take_profit_order_ids)
+        b.status = bs.status
+        b.has_exposure_breach = bs.has_exposure_breach
+        b.breach_details = bs.breach_details
+        b.updated_at = bs.updated_at
+        return b
+
     @property
     def residual_quantity(self) -> Decimal:
         """Remaining unclosed entry exposure allocated to this bracket."""

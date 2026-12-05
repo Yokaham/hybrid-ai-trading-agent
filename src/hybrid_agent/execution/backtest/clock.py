@@ -1,10 +1,18 @@
 """Strictly monotonic deterministic simulation clock for backtesting."""
 
+from dataclasses import dataclass
 from datetime import datetime
 
 from hybrid_agent.core.constants import TemporalOrderViolationError
 from hybrid_agent.core.models import validate_utc_timestamp
 from hybrid_agent.execution.backtest.exceptions import ClockNotInitializedError
+
+
+@dataclass(frozen=True)
+class SimulationClockRollbackSnapshot:
+    """Immutable rollback snapshot of SimulationClock state."""
+
+    current_time: datetime | None
 
 
 class SimulationClock:
@@ -91,6 +99,16 @@ class SimulationClock:
     def reset(self) -> None:
         """Reset the clock back to the uninitialized state."""
         self._current_time = None
+
+    def snapshot_state(self) -> SimulationClockRollbackSnapshot:
+        """Capture an immutable snapshot of the current clock state."""
+        return SimulationClockRollbackSnapshot(current_time=self._current_time)
+
+    def restore_state(self, snapshot: SimulationClockRollbackSnapshot) -> None:
+        """Restore clock state from a SimulationClockRollbackSnapshot."""
+        if snapshot.current_time is not None:
+            validate_utc_timestamp(snapshot.current_time)
+        self._current_time = snapshot.current_time
 
     def __repr__(self) -> str:
         current_str = self._current_time.isoformat() if self._current_time else "UNINITIALIZED"

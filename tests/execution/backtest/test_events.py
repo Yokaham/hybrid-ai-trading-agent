@@ -1,6 +1,7 @@
 """Unit tests for backtesting event DTOs and priority contracts."""
 
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 
 import pytest
 from pydantic import ValidationError
@@ -19,6 +20,7 @@ from hybrid_agent.execution.backtest.events import (
     PortfolioMarkedEvent,
     PositionUpdatedEvent,
 )
+from hybrid_agent.execution.backtest.provenance import OpeningMarketObservation
 
 
 @pytest.fixture
@@ -88,15 +90,31 @@ def test_market_bar_closed_event_before_end_time_rejected(sample_bar: Bar) -> No
 
 
 def test_market_bar_opened_event_valid(sample_bar: Bar) -> None:
-    evt = MarketBarOpenedEvent(timestamp=sample_bar.start_time, bar=sample_bar)
+    obs = OpeningMarketObservation(
+        symbol=sample_bar.symbol,
+        open_price=Decimal(str(sample_bar.open)),
+        market_time=sample_bar.start_time,
+        availability_time=sample_bar.start_time,
+        market_event_id="open-1",
+        provenance=sample_bar.provenance,
+    )
+    evt = MarketBarOpenedEvent(timestamp=sample_bar.start_time, observation=obs)
     assert evt.timestamp == sample_bar.start_time
-    assert evt.bar == sample_bar
+    assert evt.observation == obs
 
 
 def test_market_bar_opened_event_mismatch_rejected(sample_bar: Bar) -> None:
+    obs = OpeningMarketObservation(
+        symbol=sample_bar.symbol,
+        open_price=Decimal(str(sample_bar.open)),
+        market_time=sample_bar.start_time,
+        availability_time=sample_bar.start_time,
+        market_event_id="open-2",
+        provenance=sample_bar.provenance,
+    )
     t_mismatch = sample_bar.start_time + timedelta(seconds=1)
     with pytest.raises(ValidationError, match="Temporal boundary mismatch"):
-        MarketBarOpenedEvent(timestamp=t_mismatch, bar=sample_bar)
+        MarketBarOpenedEvent(timestamp=t_mismatch, observation=obs)
 
 
 def test_order_submitted_event(sample_order: Order) -> None:

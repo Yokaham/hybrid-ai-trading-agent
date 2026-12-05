@@ -1,6 +1,7 @@
 """Unit tests for deterministic EventQueue and causal boundary ordering."""
 
 from datetime import UTC, datetime, timedelta
+from decimal import Decimal
 
 import pytest
 
@@ -31,6 +32,7 @@ from hybrid_agent.execution.backtest.exceptions import (
     RetroactiveEventError,
     SequenceIdOverflowError,
 )
+from hybrid_agent.execution.backtest.provenance import OpeningMarketObservation
 
 
 class DummyCustomEvent(BaseEvent, frozen=True):
@@ -400,8 +402,16 @@ def test_critical_zero_latency_boundary_sequence(queue: EventQueue) -> None:
     )
 
     # 5. Enqueue Bar t+1 Opened Event at boundary T
+    obs_t1 = OpeningMarketObservation(
+        symbol=bar_t1.symbol,
+        open_price=Decimal(str(bar_t1.open)),
+        market_time=bar_t1.start_time,
+        availability_time=bar_t1.start_time,
+        market_event_id="open-t1",
+        provenance=bar_t1.provenance,
+    )
     queue.enqueue(
-        MarketBarOpenedEvent(timestamp=t_boundary, bar=bar_t1),
+        MarketBarOpenedEvent(timestamp=t_boundary, observation=obs_t1),
         priority=EventPriority.MARKET_BAR_OPENED,
     )
 
@@ -529,8 +539,16 @@ def test_order_submitted_after_open_event_cannot_execute_retrospectively(queue: 
     )
 
     # 1. MarketBarOpenedEvent is enqueued and dispatched first (Priority 5)
+    obs_late = OpeningMarketObservation(
+        symbol=bar_t1.symbol,
+        open_price=Decimal(str(bar_t1.open)),
+        market_time=bar_t1.start_time,
+        availability_time=bar_t1.start_time,
+        market_event_id="open-late",
+        provenance=bar_t1.provenance,
+    )
     queue.enqueue(
-        MarketBarOpenedEvent(timestamp=t_boundary, bar=bar_t1),
+        MarketBarOpenedEvent(timestamp=t_boundary, observation=obs_late),
         priority=EventPriority.MARKET_BAR_OPENED,
     )
     open_evt = queue.pop()

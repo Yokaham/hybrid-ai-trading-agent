@@ -2,8 +2,10 @@
 
 import copy
 import uuid
+from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
+from types import MappingProxyType
 
 from hybrid_agent.core.constants import OrderSide, TemporalOrderViolationError
 from hybrid_agent.core.models import InstrumentSpecification, validate_utc_timestamp
@@ -25,8 +27,21 @@ from hybrid_agent.execution.backtest.portfolio.ledger import (
 from hybrid_agent.execution.backtest.portfolio.positions import (
     AccountingClassification,
     InstrumentAccountingIdentity,
+    PositionRecordSnapshot,
     PositionTracker,
 )
+
+
+@dataclass(frozen=True)
+class PortfolioRollbackSnapshot:
+    """Deeply immutable rollback snapshot of Portfolio state."""
+
+    cashbook_balances: MappingProxyType[str, Decimal]
+    ledger_entry_count: int
+    ledger_next_sequence_id: int
+    positions: MappingProxyType[str, PositionRecordSnapshot]
+    cumulative_realized_pnl: MappingProxyType[str, Decimal]
+    instrument_identities: MappingProxyType[str, InstrumentAccountingIdentity]
 
 
 class Portfolio:
@@ -691,3 +706,36 @@ class Portfolio:
             del self.ledger._entries[ledger_entries_len:]
             self.ledger._next_sequence_id = ledger_seq
             raise
+
+    def snapshot_state(self) -> PortfolioRollbackSnapshot:
+        """Capture a deeply immutable rollback snapshot of Portfolio state."""
+        return PortfolioRollbackSnapshot(
+            cashbook_balances=MappingProxyType(dict(self.cashbook._balances)),
+            ledger_entry_count=len(self.ledger._entries),
+            ledger_next_sequence_id=self.ledger._next_sequence_id,
+            positions=MappingProxyType(
+                {
+                    sym: PositionRecordSnapshot.from_record(rec)
+                    for sym, rec in self.positions._positions.items()
+                }
+            ),
+            cumulative_realized_pnl=MappingProxyType(dict(self.positions._cumulative_realized_pnl)),
+            instrument_identities=MappingProxyType(dict(self.positions._instrument_identities)),
+        )
+
+    def restore_state(self, snapshot: PortfolioRollbackSnapshot) -> None:
+        """Restore Portfolio state from a PortfolioRollbackSnapshot."""
+        self.cashbook._balances = dict(snapshot.cashbook_balances)
+        del self.ledger._entries[snapshot.ledger_entry_count :]
+        self.ledger._next_sequence_id = snapshot.ledger_next_sequence_id
+        self.positions._positions = {sym: ps.to_record() for sym, ps in snapshot.positions.items()}
+        self.positions._cumulative_realized_pnl = dict(snapshot.cumulative_realized_pnl)
+        self.positions._instrument_identities = dict(snapshot.instrument_identities)
+
+    def reset(self) -> None:
+        """Reset cash balances, ledger entries, and positions while preserving identities."""
+        self.cashbook._balances.clear()
+        self.ledger._entries.clear()
+        self.ledger._next_sequence_id = 1
+        self.positions._positions.clear()
+        self.positions._cumulative_realized_pnl.clear()

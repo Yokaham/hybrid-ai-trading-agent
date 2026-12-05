@@ -20,6 +20,7 @@ from hybrid_agent.execution.backtest.portfolio.ledger import (
 )
 from hybrid_agent.execution.backtest.portfolio.portfolio import (
     Portfolio,
+    PortfolioRollbackSnapshot,
 )
 from hybrid_agent.execution.backtest.portfolio.positions import (
     AccountingClassification,
@@ -27,6 +28,7 @@ from hybrid_agent.execution.backtest.portfolio.positions import (
     OversellingError,
     PositionAccountingModel,
     PositionFillResult,
+    PositionRecordSnapshot,
     PositionReversalError,
     PositionTracker,
 )
@@ -46,8 +48,10 @@ __all__ = [
     "MissingFXRateError",
     "OversellingError",
     "Portfolio",
+    "PortfolioRollbackSnapshot",
     "PositionAccountingModel",
     "PositionFillResult",
+    "PositionRecordSnapshot",
     "PositionReversalError",
     "PositionTracker",
     "StaleFXRateError",

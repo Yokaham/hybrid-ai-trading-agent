@@ -1,22 +1,34 @@
-"""Event-driven historical backtest runner integrating features, risk, execution, and portfolio."""
+"""Event-driven historical backtest runner delegating to EngineCoordinator (Rev 3.9)."""
 
 import math
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from decimal import Decimal
+from typing import Any
 
 from hybrid_agent.config.settings import AppSettings
-from hybrid_agent.core.constants import OrderStatus
-from hybrid_agent.core.models import Bar, InstrumentSpecification
+from hybrid_agent.core.models import (
+    Bar,
+    DataProvenance,
+    DataSourceType,
+    InstrumentSpecification,
+    Order,
+    VolumeType,
+)
 from hybrid_agent.execution.backtest.clock import SimulationClock
 from hybrid_agent.execution.backtest.commission import (
     PercentageCommissionModel,
     ZeroCommissionModel,
 )
+from hybrid_agent.execution.backtest.coordinator import (
+    CoordinatorPolicyConfig,
+    EngineCoordinator,
+)
+from hybrid_agent.execution.backtest.event_queue import EventQueue
 from hybrid_agent.execution.backtest.events import (
     MarketBarClosedEvent,
-    OrderSubmittedEvent,
+    MarketBarOpenedEvent,
 )
 from hybrid_agent.execution.backtest.fill_engine import FillEngine
 from hybrid_agent.execution.backtest.liquidity import (
@@ -30,6 +42,11 @@ from hybrid_agent.execution.backtest.portfolio import (
     Portfolio,
     TimestampedCurrencyConverter,
 )
+from hybrid_agent.execution.backtest.provenance import (
+    OpeningMarketObservation,
+    PriorBarVolumeEvidence,
+)
+from hybrid_agent.execution.backtest.risk_tracker import PortfolioRiskTracker
 from hybrid_agent.execution.backtest.slippage import FixedSlippageModel, ZeroSlippageModel
 from hybrid_agent.execution.backtest.spread import SyntheticBarSpreadModel
 from hybrid_agent.features.chart_features import ChartFeatureExtractor
@@ -52,6 +69,12 @@ class BacktestConfig:
     spread_bps: float = 2.0
     fixed_slippage: float = 0.0
     allow_short: bool = True
+    # Milestone 3B.5 Revision 3.9 Owner Policy Decisions
+    aggregate_portfolio_risk_limit_pct: float | None = 0.05
+    opening_liquidity_overrun_policy: str | None = "PRIOR_BAR_REAL_TRADED_PROXY"
+    stop_loss_only_brackets_allowed: bool | None = True
+    short_cfd_mandatory_protective_stop: bool | None = True
+    daily_loss_reset_boundary: str | None = "UTC_MIDNIGHT"
 
 
 @dataclass(frozen=True)
@@ -74,8 +97,118 @@ class BacktestMetrics:
     equity_curve: tuple[tuple[datetime, float], ...]
 
 
+class _BarMarketDataSource:
+    """Adapts a historical bar sequence to MarketDataEventSource."""
+
+    def __init__(self, bars: Sequence[Bar]) -> None:
+        self._bars = list(bars)
+
+    def __iter__(self) -> Iterator[MarketBarClosedEvent | MarketBarOpenedEvent]:
+        prev_bar: Bar | None = None
+        for idx, bar in enumerate(self._bars):
+            prior_ev: PriorBarVolumeEvidence | None = None
+            if (
+                prev_bar is not None
+                and prev_bar.volume_type == VolumeType.REAL_TRADED
+                and not prev_bar.is_synthetic
+                and prev_bar.provenance is not None
+                and not prev_bar.provenance.is_synthetic
+                and prev_bar.provenance.source_type != DataSourceType.SIMULATED
+            ):
+                prior_ev = PriorBarVolumeEvidence(
+                    symbol=prev_bar.symbol,
+                    timeframe=prev_bar.timeframe,
+                    bar_start_time=prev_bar.start_time,
+                    bar_end_time=prev_bar.end_time,
+                    volume=Decimal(str(prev_bar.volume)),
+                    volume_type=prev_bar.volume_type,
+                    is_synthetic=prev_bar.is_synthetic,
+                    provenance=prev_bar.provenance,
+                )
+            prov = bar.provenance or DataProvenance(
+                source_name="backtest",
+                source_type=DataSourceType.SIMULATED,
+                retrieved_at=bar.start_time,
+                is_synthetic=bar.is_synthetic,
+            )
+            obs = OpeningMarketObservation(
+                symbol=bar.symbol,
+                open_price=Decimal(str(bar.open)),
+                market_time=bar.start_time,
+                availability_time=bar.start_time,
+                market_event_id=f"open-{idx}-{bar.start_time.isoformat()}",
+                provenance=prov,
+                prior_volume_evidence=prior_ev,
+            )
+            yield MarketBarOpenedEvent(timestamp=bar.start_time, observation=obs)
+            yield MarketBarClosedEvent(timestamp=bar.end_time, bar=bar)
+            prev_bar = bar
+
+    def reset(self) -> None:
+        return None
+
+
+class _ChartFeaturePipelineAdapter:
+    """Adapts ChartFeatureExtractor to FeaturePipelineProtocol."""
+
+    def __init__(self) -> None:
+        self._extractor = ChartFeatureExtractor()
+        self._last_bar: Bar | None = None
+
+    def on_bar_closed(self, bar: Bar, timestamp: datetime) -> Mapping[str, Any]:
+        self._last_bar = bar
+        feats: dict[str, Any] = dict(self._extractor.update(bar))
+        feats["__bar__"] = bar
+        return feats
+
+    def reset(self) -> None:
+        self._extractor = ChartFeatureExtractor()
+        self._last_bar = None
+
+
+class _BaseStrategyAdapter:
+    """Adapts BaseStrategy to EngineCoordinator StrategyProtocol."""
+
+    def __init__(
+        self,
+        strategy: BaseStrategy,
+        spec: InstrumentSpecification,
+        portfolio: Portfolio,
+        sentiment_by_time: Mapping[datetime, float] | None,
+        allow_short: bool,
+    ) -> None:
+        self._strategy = strategy
+        self._spec = spec
+        self._portfolio = portfolio
+        self._sentiment_by_time = sentiment_by_time or {}
+        self._allow_short = allow_short
+
+    def on_features(
+        self, symbol: str, features: Mapping[str, Any], timestamp: datetime
+    ) -> Sequence[Order]:
+        bar = features.get("__bar__")
+        if not isinstance(bar, Bar):
+            return ()
+        clean_feats = {k: float(v) for k, v in features.items() if k != "__bar__"}
+        equity = float(self._portfolio.get_total_equity(as_of=timestamp))
+        ctx = StrategyContext(
+            symbol=symbol,
+            bar=bar,
+            features=clean_feats,
+            position=self._portfolio.positions.get_position(symbol),
+            equity=equity,
+            sentiment_score=self._sentiment_by_time.get(bar.end_time, 0.0),
+            allow_short=self._allow_short,
+        )
+        proposed = self._strategy.on_bar(ctx, self._spec)
+        return (proposed,) if proposed is not None else ()
+
+    def reset(self) -> None:
+        self._strategy.reset()
+
+
 class BacktestRunner:
-    """Coordinates bar-by-bar backtesting with zero lookahead and realistic execution costs."""
+    """Coordinates bar-by-bar backtesting through EngineCoordinator (Rev 3.9)."""
 
     def __init__(
         self,
@@ -92,32 +225,20 @@ class BacktestRunner:
         bars: Sequence[Bar],
         sentiment_by_time: Mapping[datetime, float] | None = None,
     ) -> BacktestMetrics:
-        """Execute a deterministic backtest over chronologically ordered historical bars."""
+        """Execute a deterministic backtest through EngineCoordinator."""
         if not bars:
             raise ValueError("Cannot run backtest on empty bar sequence")
 
         ordered_bars = sorted(bars, key=lambda b: b.end_time)
-        symbol = self.spec.symbol
+        symbol = self.spec.symbol.upper()
         acct_curr = self.config.account_currency.upper()
 
-        clock = SimulationClock(ordered_bars[0].start_time)
+        clock = SimulationClock()
+        event_queue = EventQueue(clock=clock)
         converter = TimestampedCurrencyConverter(pivot_currency=acct_curr)
         portfolio = Portfolio(
             account_currency=acct_curr,
             currency_converter=converter,
-        )
-        portfolio.register_instrument(
-            symbol=symbol,
-            accounting_classification=self.config.accounting_classification,
-            quote_currency=self.spec.quote_currency,
-            profit_currency=self.spec.profit_currency,
-            contract_size=self.spec.contract_size,
-        )
-        portfolio.initialize_cash(
-            currency=acct_curr,
-            amount=Decimal(str(self.config.initial_cash)),
-            timestamp=ordered_bars[0].start_time,
-            reference_id="opening-deposit",
         )
 
         settings = AppSettings(
@@ -128,7 +249,6 @@ class BacktestRunner:
             max_drawdown_limit_pct=min(0.20, self.config.max_drawdown_limit_pct),
         )
         risk_converter = BacktestCurrencyAdapter(converter, clock)
-        # Ensure identity rate if single-currency backtest
         if self.spec.profit_currency == acct_curr and self.spec.quote_currency == acct_curr:
             risk_engine = RiskEngine(
                 settings=settings,
@@ -153,7 +273,6 @@ class BacktestRunner:
         liq_model = DefaultLiquidityModel(
             missing_bar_volume_policy=MissingBarVolumePolicy.UNLIMITED_WITH_DIAGNOSTIC
         )
-
         fill_engine = FillEngine(
             spread_model=spread_model,
             slippage_model=slip_model,
@@ -162,124 +281,62 @@ class BacktestRunner:
             instrument_specs={symbol: self.spec},
         )
         order_manager = OrderManager()
-        feature_engine = ChartFeatureExtractor()
-        self.strategy.reset()
+        risk_tracker = PortfolioRiskTracker(
+            commission_model=comm_model,
+            aggregate_portfolio_risk_limit_pct=self.config.aggregate_portfolio_risk_limit_pct,
+            short_cfd_mandatory_protective_stop=bool(
+                self.config.short_cfd_mandatory_protective_stop
+            ),
+            stop_loss_only_brackets_allowed=bool(self.config.stop_loss_only_brackets_allowed),
+            daily_loss_reset_boundary=str(self.config.daily_loss_reset_boundary or "UTC_MIDNIGHT"),
+        )
 
-        equity_curve: list[tuple[datetime, float]] = []
-        peak_equity = self.config.initial_cash
-        max_dd_pct = 0.0
-        total_fills = 0
-        trade_pnls: list[float] = []
-        last_realized_total = Decimal(0)
+        policy_cfg = CoordinatorPolicyConfig(
+            initial_cash=Decimal(str(self.config.initial_cash)),
+            account_currency=acct_curr,
+            aggregate_portfolio_risk_limit_pct=self.config.aggregate_portfolio_risk_limit_pct,
+            opening_liquidity_overrun_policy=self.config.opening_liquidity_overrun_policy,
+            stop_loss_only_brackets_allowed=self.config.stop_loss_only_brackets_allowed,
+            short_cfd_mandatory_protective_stop=self.config.short_cfd_mandatory_protective_stop,
+            daily_loss_reset_boundary=self.config.daily_loss_reset_boundary,
+        )
 
-        current_day = ordered_bars[0].end_time.date()
-        day_open_equity = self.config.initial_cash
+        coordinator = EngineCoordinator(
+            config=policy_cfg,
+            clock=clock,
+            event_queue=event_queue,
+            market_source=_BarMarketDataSource(ordered_bars),
+            instrument_specs={symbol: self.spec},
+            accounting_map={symbol: self.config.accounting_classification},
+            feature_pipeline=_ChartFeaturePipelineAdapter(),
+            strategy=_BaseStrategyAdapter(
+                self.strategy,
+                self.spec,
+                portfolio,
+                sentiment_by_time,
+                self.config.allow_short,
+            ),
+            order_manager=order_manager,
+            fill_engine=fill_engine,
+            portfolio=portfolio,
+            risk_engine=risk_engine,
+            risk_tracker=risk_tracker,
+            stage_intrabar_bars=True,
+        )
+        coordinator.initialize()
+        result = coordinator.run()
 
-        for idx, bar in enumerate(ordered_bars):
-            # 1. Advance clock to bar open & match resting orders against this bar
-            clock.advance_to(bar.start_time)
-            active_orders = order_manager.get_active_orders()
-            if active_orders:
-                bracket_map: dict[str, str] = {}
-                for snap in active_orders:
-                    b = order_manager.get_bracket_for_order(snap.order.id)
-                    if b is not None:
-                        bracket_map[snap.order.id] = b.bracket_id
-                candidates = fill_engine.match_bar(
-                    bar=bar,
-                    active_orders=active_orders,
-                    market_event_id=f"bar-{idx}-{bar.start_time.isoformat()}",
-                    bracket_membership=bracket_map or None,
-                )
-                for cand in candidates:
-                    # Skip if order was already closed by an earlier OCO sibling fill in the same bar
-                    current_snap = order_manager.get_execution_state(cand.order_id)
-                    if current_snap.is_terminal:
-                        continue
-                    order_manager.record_fill(cand.fill_record)
-                    portfolio_evt, comm_curr = cand.to_portfolio_event_and_currency()
-                    pos_evt = portfolio.apply_fill(
-                        event=portfolio_evt,
-                        spec=self.spec,
-                        accounting_type=self.config.accounting_classification,
-                        commission_currency=comm_curr,
-                    )
-                    total_fills += 1
-
-                    # Track closed trade PnL deltas
-                    curr_realized = portfolio.positions.get_cumulative_realized_pnl(
-                        self.spec.profit_currency
-                    )
-                    if curr_realized != last_realized_total:
-                        trade_pnls.append(float(curr_realized - last_realized_total))
-                        last_realized_total = curr_realized
-
-                    _ = pos_evt
-
-            # 2. Bar close: advance clock, update features, mark portfolio
-            clock.advance_to(bar.end_time)
-            _closed_evt = MarketBarClosedEvent(bar=bar, timestamp=bar.end_time)
-            features = feature_engine.update(bar)
-
-            marked = portfolio.mark_portfolio(
-                timestamp=bar.end_time,
-                current_prices={symbol: bar.close},
-                peak_equity=peak_equity,
-            )
-            equity = marked.equity
-            peak_equity = max(peak_equity, equity)
-            max_dd_pct = max(max_dd_pct, marked.drawdown_pct)
-            equity_curve.append((bar.end_time, equity))
-
-            if bar.end_time.date() != current_day:
-                current_day = bar.end_time.date()
-                day_open_equity = max(1e-9, equity)
-
-            daily_loss_pct = max(0.0, (day_open_equity - equity) / day_open_equity)
-            current_dd_frac = (
-                max(0.0, (peak_equity - equity) / peak_equity) if peak_equity > 0 else 0.0
-            )
-
-            # 3. Evaluate strategy on closed bar (resting order becomes eligible on NEXT bar)
-            sentiment = (sentiment_by_time or {}).get(bar.end_time, 0.0)
-            ctx = StrategyContext(
-                symbol=symbol,
-                bar=bar,
-                features=features,
-                position=portfolio.positions.get_position(symbol),
-                equity=equity,
-                sentiment_score=sentiment,
-                allow_short=self.config.allow_short,
-            )
-            proposed = self.strategy.on_bar(ctx, self.spec)
-            if proposed is not None:
-                check = risk_engine.evaluate_order(
-                    order=proposed,
-                    portfolio_equity=equity,
-                    current_drawdown_pct=current_dd_frac,
-                    daily_loss_pct=daily_loss_pct,
-                    instrument_spec=self.spec,
-                    reference_price=float(bar.close),
-                )
-                if check.approved:
-                    proposed.transition_to(OrderStatus.APPROVED, timestamp=bar.end_time)
-                    sub_evt = OrderSubmittedEvent(
-                        order=proposed,
-                        timestamp=bar.end_time,
-                        submission_time=bar.end_time,
-                    )
-                    order_manager.register_order(sub_evt, instrument_spec=self.spec)
-
-        final_equity = equity_curve[-1][1] if equity_curve else self.config.initial_cash
+        equity_curve = list(result.equity_curve)
+        final_equity = result.final_equity
         net_profit = final_equity - self.config.initial_cash
         return_pct = (net_profit / self.config.initial_cash) * 100.0
 
+        trade_pnls = result.realized_trade_pnls
         wins = sum(1 for p in trade_pnls if p > 0)
         losses = sum(1 for p in trade_pnls if p < 0)
         closed_trades = len(trade_pnls)
         win_rate = (wins / closed_trades) if closed_trades > 0 else 0.0
 
-        # Annualized Sharpe from bar-to-bar equity returns
         returns = [
             (equity_curve[i][1] - equity_curve[i - 1][1]) / equity_curve[i - 1][1]
             for i in range(1, len(equity_curve))
@@ -296,7 +353,7 @@ class BacktestRunner:
         return BacktestMetrics(
             symbol=symbol,
             total_bars=len(ordered_bars),
-            total_fills=total_fills,
+            total_fills=result.total_fills,
             closed_trades=closed_trades,
             winning_trades=wins,
             losing_trades=losses,
@@ -305,7 +362,7 @@ class BacktestRunner:
             final_equity=final_equity,
             net_profit=net_profit,
             return_pct=return_pct,
-            max_drawdown_pct=max_dd_pct,
+            max_drawdown_pct=result.max_drawdown_pct,
             sharpe_ratio=sharpe,
             equity_curve=tuple(equity_curve),
         )
