@@ -1,6 +1,9 @@
 """Cross-platform Web Dashboard (Windows, macOS, Linux, Mobile Browser) for Hybrid AI Trading Agent."""
 
+import hmac
 import json
+import os
+import secrets
 import threading
 import webbrowser
 from datetime import UTC, datetime
@@ -122,8 +125,9 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
 </div>
 
 <script>
+const HYBRID_TOKEN = "__HYBRID_TOKEN__";
 async function api(path, body) {
-  const res = await fetch(path, body ? {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body)} : {});
+  const res = await fetch(path, body ? {method:'POST', headers:{'Content-Type':'application/json','X-Hybrid-Token':HYBRID_TOKEN}, body:JSON.stringify(body)} : {});
   return res.json();
 }
 async function connectAccount() {
@@ -189,9 +193,10 @@ refreshState();
 class WebBotRuntime:
     """Thread-safe runtime state backing the cross-platform HTTP API and Web UI."""
 
-    def __init__(self) -> None:
+    def __init__(self, api_token: str | None = None) -> None:
         self.controller = BotController()
         self.ollama_mgr = OllamaLifecycleManager()
+        self.api_token = api_token or os.getenv("HYBRID_WEB_TOKEN") or secrets.token_urlsafe(24)
         self.logs: list[str] = []
         self.bot_status = "Account: Disconnected | Bot: Idle"
         self._stop_event = threading.Event()
@@ -268,12 +273,13 @@ class WebBotRuntime:
 
             mgr = SymbolModelManager()
             ml_model: LightGBMSignalModel | None = None
+            tf_enum = Timeframe.from_string(timeframe_str)
             if symbols:
                 try:
-                    ml_model, rep = mgr.get_or_train(symbols[0])
+                    ml_model, rep = mgr.get_or_train(symbols[0], timeframe=tf_enum)
                     if rep is not None:
                         self.log(
-                            f"Trained {symbols[0]} model ({rep.device_used}): val={rep.val_accuracy:.1%}"
+                            f"Trained {symbols[0]} ({tf_enum.value}) model ({rep.device_used}): val={rep.val_accuracy:.1%}"
                         )
                 except Exception as exc:  # noqa: BLE001
                     self.log(f"Auto-train skipped: {exc}")
@@ -336,7 +342,7 @@ def make_handler(runtime: WebBotRuntime) -> type[BaseHTTPRequestHandler]:
             if self.path == "/api/state":
                 self._send_json(200, runtime.state_dict())
                 return
-            html = _DASHBOARD_HTML.encode("utf-8")
+            html = _DASHBOARD_HTML.replace("__HYBRID_TOKEN__", runtime.api_token).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(html)))
@@ -344,6 +350,10 @@ def make_handler(runtime: WebBotRuntime) -> type[BaseHTTPRequestHandler]:
             self.wfile.write(html)
 
         def do_POST(self) -> None:
+            provided = self.headers.get("X-Hybrid-Token", "")
+            if not provided or not hmac.compare_digest(provided, runtime.api_token):
+                self._send_json(401, {"error": "Unauthorized: missing or invalid X-Hybrid-Token"})
+                return
             length = int(self.headers.get("Content-Length") or 0)
             raw = self.rfile.read(length).decode("utf-8") if length > 0 else "{}"
             payload: dict[str, Any] = json.loads(raw)

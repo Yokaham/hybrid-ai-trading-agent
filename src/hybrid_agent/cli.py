@@ -20,15 +20,20 @@ from hybrid_agent.risk.policy import RiskEngine, SimpleFixedRateConverter
 from hybrid_agent.strategy import HybridAIStrategy, TrendMomentumStrategy
 
 
-def _load_default_ml_model(symbol: str | None = None) -> LightGBMSignalModel | None:
+def _load_default_ml_model(
+    symbol: str | None = None, timeframe: Timeframe = Timeframe.D1
+) -> LightGBMSignalModel | None:
     from pathlib import Path
 
     from hybrid_agent.models import SymbolModelManager
 
     if symbol is not None:
         mgr = SymbolModelManager()
-        if mgr.model_path(symbol).exists():
-            return LightGBMSignalModel.load(mgr.model_path(symbol))
+        if mgr.model_path(symbol, timeframe=timeframe).exists():
+            return LightGBMSignalModel.load(
+                mgr.model_path(symbol, timeframe=timeframe),
+                expected_timeframe=timeframe.value,
+            )
 
     model_path = Path("data/models/hybrid_lgbm.pkl")
     if model_path.exists():
@@ -180,14 +185,25 @@ def main(argv: list[str] | None = None) -> int:
                 articles = YahooNewsProvider().fetch_news(args.symbol, limit=25)
                 sentiment_map = SentimentTimelineBuilder().build(args.symbol, bars, articles)
             metrics = BacktestRunner(
-                cfg, HybridAIStrategy(ml_model=_load_default_ml_model(args.symbol)), spec
+                cfg,
+                HybridAIStrategy(ml_model=_load_default_ml_model(args.symbol, timeframe=tf)),
+                spec,
             ).run(bars, sentiment_map)
             print(
                 f"[{metrics.symbol}] Bars={metrics.total_bars} Fills={metrics.total_fills} "
                 f"Closed={metrics.closed_trades} WinRate={metrics.win_rate:.1%} "
                 f"NetProfit=${metrics.net_profit:,.2f} ({metrics.return_pct:+.2f}%) "
-                f"MaxDD={metrics.max_drawdown_pct:.2f}% Sharpe={metrics.sharpe_ratio:.2f}"
+                f"B&H={metrics.buy_and_hold_return_pct:+.2f}% "
+                f"MaxDD={metrics.max_drawdown_pct:.2f}% Sharpe={metrics.sharpe_ratio:.2f} "
+                f"Sortino={metrics.sortino_ratio:.2f} PF={metrics.profit_factor:.2f}"
             )
+            if metrics.monte_carlo is not None:
+                mc = metrics.monte_carlo
+                print(
+                    f"  MonteCarlo({mc.simulations}): P(profit)={mc.prob_of_profit:.1%} "
+                    f"p5={mc.p5_return_pct:+.2f}% median={mc.median_return_pct:+.2f}% "
+                    f"p95_DD={mc.p95_max_drawdown_pct:.2f}%"
+                )
             return 0
 
         res = WalkForwardOptimizer(cfg, spec).optimize(bars, n_trials=args.trials)

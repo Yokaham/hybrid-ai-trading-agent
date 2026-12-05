@@ -10,6 +10,7 @@ from typing import Any, Protocol, runtime_checkable
 
 from hybrid_agent.core.constants import OrderStatus
 from hybrid_agent.core.models import Bar, InstrumentSpecification, Order, Timeframe
+from hybrid_agent.data.feed import MarketDataFeed
 from hybrid_agent.data.news import BaseNewsProvider
 from hybrid_agent.execution.base import BaseBroker
 from hybrid_agent.features.chart_features import ChartFeatureExtractor
@@ -18,6 +19,7 @@ from hybrid_agent.features.sentiment import (
     LLMNewsImpactScorer,
 )
 from hybrid_agent.models.experience import ExperienceStore
+from hybrid_agent.models.profit_allocator import ProfitAllocator
 from hybrid_agent.risk.policy import RiskEngine
 from hybrid_agent.strategy.base import BaseStrategy, StrategyContext
 from hybrid_agent.strategy.scalping import compute_htf_trend
@@ -57,6 +59,8 @@ class LiveTradingAgent:
         allow_short: bool = True,
         state_path: str | Path | None = None,
         audit_log_path: str | Path | None = None,
+        market_feed: MarketDataFeed | None = None,
+        profit_allocator: ProfitAllocator | None = None,
     ) -> None:
         self.broker = broker
         self.strategy = strategy
@@ -70,6 +74,8 @@ class LiveTradingAgent:
         self.allow_short = allow_short
         self.state_path = Path(state_path) if state_path is not None else None
         self.audit_log_path = Path(audit_log_path) if audit_log_path is not None else None
+        self.market_feed = market_feed
+        self.profit_allocator = profit_allocator
 
         self._peak_equity: float | None = None
         self._day_open_equity: float | None = None
@@ -162,6 +168,9 @@ class LiveTradingAgent:
                 continue
 
             latest_bar = closed_bars[-1]
+            if self.market_feed is not None:
+                for b in closed_bars:
+                    self.market_feed.append_bar(b)
             last_seen = self._last_processed_bar_end.get(symbol)
             if last_seen is not None and latest_bar.end_time <= last_seen:
                 continue
@@ -294,6 +303,16 @@ class LiveTradingAgent:
                 executed.take_profit_price,
             )
 
+        if self.profit_allocator is not None:
+            alloc = self.profit_allocator.evaluate(self.broker.get_equity())
+            if alloc.sweep_amount > 0:
+                self._audit(
+                    "profit_sweep",
+                    {
+                        "sweep_amount": alloc.sweep_amount,
+                        "recommended_mode": alloc.recommended_mode,
+                    },
+                )
         self._save_state()
         return submitted_orders
 
