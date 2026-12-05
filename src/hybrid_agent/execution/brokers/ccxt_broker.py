@@ -33,7 +33,12 @@ class CCXTBroker(BaseBroker):
 
     def __init__(self, config: CCXTConfig | None = None, *, client: Any | None = None) -> None:
         self.config = config or CCXTConfig()
+        if not self.config.sandbox:
+            raise RuntimeError(
+                "SAFETY BLOCK: Live trading is disabled by policy. CCXTConfig.sandbox must be True."
+            )
         self._exchange = client
+        self._broker_order_ids: dict[str, str] = {}
 
     def _get_exchange(self) -> Any:
         if self._exchange is None:
@@ -121,24 +126,32 @@ class CCXTBroker(BaseBroker):
         return bars
 
     def submit_order(self, order: Order) -> Order:
+        if order.id in self._broker_order_ids:
+            return order.model_copy(deep=True)
         ex = self._get_exchange()
         side_str = "buy" if order.side == OrderSide.BUY else "sell"
         type_str = "limit" if order.order_type == OrderType.LIMIT else "market"
-        ex.create_order(
+        resp = ex.create_order(
             symbol=order.symbol,
             type=type_str,
             side=side_str,
             amount=float(order.quantity),
             price=float(order.limit_price) if order.limit_price is not None else None,
+            params={"clientOrderId": order.id},
         )
+        if isinstance(resp, dict) and resp.get("id"):
+            self._broker_order_ids[order.id] = str(resp["id"])
         updated = order.model_copy(deep=True)
         now = datetime.now(UTC)
         if updated.status == OrderStatus.PENDING_RISK:
             updated.transition_to(OrderStatus.APPROVED, timestamp=now)
         updated.transition_to(OrderStatus.SUBMITTED, timestamp=now)
+        if isinstance(resp, dict) and str(resp.get("status", "")).lower() == "closed":
+            updated.transition_to(OrderStatus.FILLED, timestamp=now)
         return updated
 
     def cancel_order(self, order_id: str) -> bool:
         ex = self._get_exchange()
-        ex.cancel_order(order_id)
+        broker_oid = self._broker_order_ids.get(order_id, order_id)
+        ex.cancel_order(broker_oid)
         return True

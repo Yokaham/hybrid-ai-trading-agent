@@ -75,6 +75,7 @@ class LiveTradingAgent:
         self._day_open_equity: float | None = None
         self._current_day: date = datetime.now(UTC).date()
         self._last_processed_bar_end: dict[str, datetime] = {}
+        self._pending_orders: dict[str, dict[str, Any]] = {}
         self._load_state()
 
     def _load_state(self) -> None:
@@ -90,6 +91,10 @@ class LiveTradingAgent:
                 sym: datetime.fromisoformat(ts)
                 for sym, ts in (raw.get("last_processed_bar_end") or {}).items()
             }
+            self._pending_orders = dict(raw.get("pending_orders") or {})
+            broker_ids = getattr(self.broker, "_broker_order_ids", None)
+            if isinstance(broker_ids, dict) and isinstance(raw.get("broker_order_ids"), dict):
+                broker_ids.update({str(k): str(v) for k, v in raw["broker_order_ids"].items()})
         except Exception as exc:  # noqa: BLE001
             logger.warning(
                 "Failed to restore LiveTradingAgent state from %s: %s", self.state_path, exc
@@ -106,6 +111,8 @@ class LiveTradingAgent:
             "last_processed_bar_end": {
                 sym: ts.isoformat() for sym, ts in self._last_processed_bar_end.items()
             },
+            "pending_orders": self._pending_orders,
+            "broker_order_ids": dict(getattr(self.broker, "_broker_order_ids", {}) or {}),
         }
         self.state_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
 
@@ -260,6 +267,15 @@ class LiveTradingAgent:
                 continue
 
             submitted_orders.append(executed)
+            if executed.status in (OrderStatus.APPROVED, OrderStatus.SUBMITTED):
+                self._pending_orders[executed.id] = {
+                    "symbol": executed.symbol,
+                    "side": executed.side.value,
+                    "qty": executed.quantity,
+                    "status": executed.status.value,
+                }
+            else:
+                self._pending_orders.pop(executed.id, None)
             self._audit(
                 "order_submitted",
                 {

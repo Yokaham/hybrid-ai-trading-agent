@@ -48,6 +48,8 @@ class MT5Broker(BaseBroker):
         self.config = config or MT5Config()
         self._mt5 = client
         self._connected = False
+        self._broker_order_ids: dict[str, str] = {}
+        self._last_fill_details: dict[str, tuple[float, float]] = {}
 
     def _get_client(self) -> Any:
         if self._mt5 is None:
@@ -207,6 +209,9 @@ class MT5Broker(BaseBroker):
         return bars
 
     def submit_order(self, order: Order) -> Order:
+        if order.id in self._broker_order_ids:
+            return order.model_copy(deep=True)
+
         mt5 = self._get_client()
         mt5.symbol_select(order.symbol, True)
         tick = mt5.symbol_info_tick(order.symbol)
@@ -214,14 +219,32 @@ class MT5Broker(BaseBroker):
             raise ConnectionError(f"MT5 tick unavailable for '{order.symbol}': {mt5.last_error()}")
 
         is_buy = order.side == OrderSide.BUY
-        price = float(tick.ask if is_buy else tick.bid)
-        if order.order_type == OrderType.LIMIT and order.limit_price is not None:
-            price = float(order.limit_price)
+        is_limit = order.order_type == OrderType.LIMIT and order.limit_price is not None
+        is_stop = order.order_type == OrderType.STOP_LOSS and order.limit_price is not None
 
-        order_type_val = (
-            getattr(mt5, "ORDER_TYPE_BUY", 0) if is_buy else getattr(mt5, "ORDER_TYPE_SELL", 1)
-        )
-        action = getattr(mt5, "TRADE_ACTION_DEAL", 1)
+        if is_limit:
+            action = getattr(mt5, "TRADE_ACTION_PENDING", 5)
+            order_type_val = (
+                getattr(mt5, "ORDER_TYPE_BUY_LIMIT", 2)
+                if is_buy
+                else getattr(mt5, "ORDER_TYPE_SELL_LIMIT", 3)
+            )
+            price = float(order.limit_price)  # type: ignore[arg-type]
+        elif is_stop:
+            action = getattr(mt5, "TRADE_ACTION_PENDING", 5)
+            order_type_val = (
+                getattr(mt5, "ORDER_TYPE_BUY_STOP", 4)
+                if is_buy
+                else getattr(mt5, "ORDER_TYPE_SELL_STOP", 5)
+            )
+            price = float(order.limit_price)  # type: ignore[arg-type]
+        else:
+            action = getattr(mt5, "TRADE_ACTION_DEAL", 1)
+            order_type_val = (
+                getattr(mt5, "ORDER_TYPE_BUY", 0) if is_buy else getattr(mt5, "ORDER_TYPE_SELL", 1)
+            )
+            price = float(tick.ask if is_buy else tick.bid)
+
         filling = getattr(mt5, "ORDER_FILLING_IOC", 1)
         time_gtc = getattr(mt5, "ORDER_TIME_GTC", 0)
 
@@ -244,9 +267,19 @@ class MT5Broker(BaseBroker):
 
         result = mt5.order_send(request)
         done_code = getattr(mt5, "TRADE_RETCODE_DONE", 10009)
-        if result is None or getattr(result, "retcode", None) != done_code:
+        placed_code = getattr(mt5, "TRADE_RETCODE_PLACED", 10008)
+        retcode = getattr(result, "retcode", None)
+        if result is None or retcode not in (done_code, placed_code):
             err = getattr(result, "comment", None) or mt5.last_error()
             raise RuntimeError(f"MT5 order_send rejected for '{order.symbol}': {err}")
+
+        broker_oid = str(getattr(result, "order", "") or order.id)
+        self._broker_order_ids[order.id] = broker_oid
+        raw_vol = getattr(result, "volume", None)
+        exec_vol = float(raw_vol) if raw_vol is not None else float(order.quantity)
+        exec_px = float(getattr(result, "price", price) or price)
+        if exec_vol > 0.0:
+            self._last_fill_details[order.id] = (exec_vol, exec_px)
 
         updated = order.model_copy(deep=True)
         now = datetime.now(UTC)
@@ -254,12 +287,18 @@ class MT5Broker(BaseBroker):
             updated.transition_to(OrderStatus.APPROVED, timestamp=now)
         if updated.status == OrderStatus.APPROVED:
             updated.transition_to(OrderStatus.SUBMITTED, timestamp=now)
-        updated.transition_to(OrderStatus.FILLED, timestamp=now)
+        if (
+            action == getattr(mt5, "TRADE_ACTION_DEAL", 1)
+            and retcode == done_code
+            and exec_vol >= float(order.quantity) - 1e-9
+        ):
+            updated.transition_to(OrderStatus.FILLED, timestamp=now)
         return updated
 
     def cancel_order(self, order_id: str) -> bool:
         mt5 = self._get_client()
+        broker_oid = self._broker_order_ids.get(order_id, order_id)
         remove_action = getattr(mt5, "TRADE_ACTION_REMOVE", 8)
-        result = mt5.order_send({"action": remove_action, "order": int(order_id)})
+        result = mt5.order_send({"action": remove_action, "order": int(broker_oid)})
         done_code = getattr(mt5, "TRADE_RETCODE_DONE", 10009)
         return bool(result is not None and getattr(result, "retcode", None) == done_code)

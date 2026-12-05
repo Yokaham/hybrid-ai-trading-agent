@@ -1,0 +1,104 @@
+"""Tests for Milestone D broker safety, limit routing, idempotency, and recovery."""
+
+from datetime import UTC, datetime
+from types import SimpleNamespace
+from unittest.mock import MagicMock
+
+import pytest
+
+from hybrid_agent.core.constants import OrderSide, OrderStatus, OrderType
+from hybrid_agent.core.models import Order
+from hybrid_agent.execution.brokers.alpaca import AlpacaBroker, AlpacaConfig
+from hybrid_agent.execution.brokers.ccxt_broker import CCXTBroker, CCXTConfig
+from hybrid_agent.execution.brokers.mt5 import MT5Broker, MT5Config
+
+
+def _sample_limit_order() -> Order:
+    now = datetime.now(UTC)
+    return Order(
+        id="ord-lim-1",
+        symbol="AAPL",
+        side=OrderSide.BUY,
+        order_type=OrderType.LIMIT,
+        quantity=10.0,
+        limit_price=150.0,
+        status=OrderStatus.APPROVED,
+        created_at=now,
+        updated_at=now,
+    )
+
+
+def test_mt5_limit_routing_partial_fill_and_idempotency() -> None:
+    mock_mt5 = MagicMock()
+    mock_mt5.TRADE_ACTION_PENDING = 5
+    mock_mt5.TRADE_ACTION_DEAL = 1
+    mock_mt5.ORDER_TYPE_BUY_LIMIT = 2
+    mock_mt5.TRADE_RETCODE_DONE = 10009
+    mock_mt5.TRADE_RETCODE_PLACED = 10008
+    mock_mt5.symbol_info_tick.return_value = SimpleNamespace(ask=151.0, bid=150.5)
+    mock_mt5.order_send.return_value = SimpleNamespace(
+        retcode=10008, order=998877, volume=0.0, price=150.0
+    )
+
+    broker = MT5Broker(MT5Config(require_demo_account=True), client=mock_mt5)
+    res = broker.submit_order(_sample_limit_order())
+    assert res.status == OrderStatus.SUBMITTED  # NOT prematurely FILLED
+    req = mock_mt5.order_send.call_args[0][0]
+    assert req["action"] == 5
+    assert req["type"] == 2
+    assert broker._broker_order_ids["ord-lim-1"] == "998877"
+
+    # Duplicate submit is idempotent (no second order_send)
+    broker.submit_order(_sample_limit_order())
+    assert mock_mt5.order_send.call_count == 1
+
+    # Market partial fill stays SUBMITTED (not FILLED)
+    now = datetime.now(UTC)
+    mkt = Order(
+        id="ord-mkt-part",
+        symbol="AAPL",
+        side=OrderSide.BUY,
+        order_type=OrderType.MARKET,
+        quantity=10.0,
+        status=OrderStatus.APPROVED,
+        created_at=now,
+        updated_at=now,
+    )
+    mock_mt5.order_send.return_value = SimpleNamespace(
+        retcode=10009, order=998878, volume=4.0, price=151.0
+    )
+    res_part = broker.submit_order(mkt)
+    assert res_part.status == OrderStatus.SUBMITTED
+
+
+def test_alpaca_live_blocked_and_idempotency() -> None:
+    with pytest.raises(RuntimeError, match="SAFETY BLOCK"):
+        AlpacaBroker(AlpacaConfig(api_key="k", api_secret="s", paper=False))
+
+    broker = AlpacaBroker(AlpacaConfig(api_key="k", api_secret="s", paper=True))
+    calls: list[tuple[str, str]] = []
+
+    def fake_req(base: str, path: str, *, method: str = "GET", payload: object = None) -> object:
+        calls.append((method, path))
+        return {"id": "alp-123", "status": "accepted"}
+
+    broker._request = fake_req  # type: ignore[method-assign]
+    res = broker.submit_order(_sample_limit_order())
+    assert res.status == OrderStatus.SUBMITTED
+    assert broker._broker_order_ids["ord-lim-1"] == "alp-123"
+    broker.submit_order(_sample_limit_order())
+    assert len(calls) == 1  # idempotent
+
+
+def test_ccxt_live_blocked_and_idempotency() -> None:
+    with pytest.raises(RuntimeError, match="SAFETY BLOCK"):
+        CCXTBroker(CCXTConfig(sandbox=False))
+
+    mock_ex = MagicMock()
+    mock_ex.create_order.return_value = {"id": "ccxt-99", "status": "open"}
+    broker = CCXTBroker(CCXTConfig(sandbox=True), client=mock_ex)
+    res = broker.submit_order(_sample_limit_order())
+    assert res.status == OrderStatus.SUBMITTED
+    assert broker._broker_order_ids["ord-lim-1"] == "ccxt-99"
+    broker.submit_order(_sample_limit_order())
+    assert mock_ex.create_order.call_count == 1

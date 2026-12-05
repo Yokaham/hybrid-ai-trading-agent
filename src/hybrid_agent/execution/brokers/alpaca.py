@@ -1,6 +1,8 @@
 """Alpaca Markets REST broker adapter (Paper trading by default, cross-platform)."""
 
 import json
+import time
+import urllib.error
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass
@@ -50,7 +52,12 @@ class AlpacaBroker(BaseBroker):
     def __init__(self, config: AlpacaConfig) -> None:
         if not config.api_key or not config.api_secret:
             raise ValueError("AlpacaBroker requires both api_key and api_secret")
+        if not config.paper:
+            raise RuntimeError(
+                "SAFETY BLOCK: Live trading is disabled by policy. AlpacaConfig.paper must be True."
+            )
         self.config = config
+        self._broker_order_ids: dict[str, str] = {}
 
     def _request(
         self,
@@ -59,6 +66,7 @@ class AlpacaBroker(BaseBroker):
         *,
         method: str = "GET",
         payload: dict[str, Any] | None = None,
+        retries: int = 2,
     ) -> Any:
         url = f"{base_url.rstrip('/')}{path}"
         headers = {
@@ -67,10 +75,18 @@ class AlpacaBroker(BaseBroker):
             "Content-Type": "application/json",
         }
         data = json.dumps(payload).encode("utf-8") if payload is not None else None
-        req = urllib.request.Request(url, data=data, headers=headers, method=method)
-        with urllib.request.urlopen(req, timeout=15.0) as resp:
-            raw = resp.read().decode("utf-8")
-            return json.loads(raw) if raw else {}
+        last_exc: Exception | None = None
+        for attempt in range(retries + 1):
+            try:
+                req = urllib.request.Request(url, data=data, headers=headers, method=method)
+                with urllib.request.urlopen(req, timeout=15.0) as resp:
+                    raw = resp.read().decode("utf-8")
+                    return json.loads(raw) if raw else {}
+            except (urllib.error.URLError, TimeoutError, OSError) as exc:
+                last_exc = exc
+                if attempt < retries:
+                    time.sleep(0.1 * (2**attempt))
+        raise ConnectionError(f"Alpaca request failed after {retries + 1} attempts: {last_exc}")
 
     def get_equity(self) -> float:
         acct = self._request(self.config.trading_url, "/v2/account")
@@ -145,12 +161,15 @@ class AlpacaBroker(BaseBroker):
         return bars
 
     def submit_order(self, order: Order) -> Order:
+        if order.id in self._broker_order_ids:
+            return order.model_copy(deep=True)
         payload: dict[str, Any] = {
             "symbol": order.symbol.upper(),
             "qty": str(order.quantity),
             "side": "buy" if order.side == OrderSide.BUY else "sell",
             "type": "limit" if order.order_type == OrderType.LIMIT else "market",
             "time_in_force": "gtc",
+            "client_order_id": order.id,
         }
         if order.limit_price is not None:
             payload["limit_price"] = str(order.limit_price)
@@ -159,14 +178,24 @@ class AlpacaBroker(BaseBroker):
             payload["take_profit"] = {"limit_price": str(order.take_profit_price)}
             payload["stop_loss"] = {"stop_price": str(order.stop_loss_price)}
 
-        self._request(self.config.trading_url, "/v2/orders", method="POST", payload=payload)
+        resp = self._request(self.config.trading_url, "/v2/orders", method="POST", payload=payload)
+        if isinstance(resp, dict) and resp.get("id"):
+            self._broker_order_ids[order.id] = str(resp["id"])
         updated = order.model_copy(deep=True)
         now = datetime.now(UTC)
         if updated.status == OrderStatus.PENDING_RISK:
             updated.transition_to(OrderStatus.APPROVED, timestamp=now)
         updated.transition_to(OrderStatus.SUBMITTED, timestamp=now)
+        if isinstance(resp, dict) and str(resp.get("status", "")).lower() == "filled":
+            updated.transition_to(OrderStatus.FILLED, timestamp=now)
         return updated
 
+    def sync_order_status(self, order_id: str) -> dict[str, Any]:
+        broker_oid = self._broker_order_ids.get(order_id, order_id)
+        res = self._request(self.config.trading_url, f"/v2/orders/{broker_oid}")
+        return dict(res) if isinstance(res, dict) else {}
+
     def cancel_order(self, order_id: str) -> bool:
-        self._request(self.config.trading_url, f"/v2/orders/{order_id}", method="DELETE")
+        broker_oid = self._broker_order_ids.get(order_id, order_id)
+        self._request(self.config.trading_url, f"/v2/orders/{broker_oid}", method="DELETE")
         return True
