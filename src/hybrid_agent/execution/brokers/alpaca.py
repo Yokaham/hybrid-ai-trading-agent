@@ -31,11 +31,7 @@ class AlpacaConfig:
 
     @property
     def trading_url(self) -> str:
-        return (
-            "https://paper-api.alpaca.markets"
-            if self.paper
-            else "https://api.alpaca.markets"
-        )
+        return "https://paper-api.alpaca.markets" if self.paper else "https://api.alpaca.markets"
 
 
 class AlpacaBroker(BaseBroker):

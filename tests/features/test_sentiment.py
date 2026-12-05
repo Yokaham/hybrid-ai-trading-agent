@@ -136,7 +136,9 @@ def test_llm_news_impact_scorer_ollama_qwen_optimized_payload() -> None:
     ).encode("utf-8")
     mock_resp.__enter__.return_value = mock_resp
 
-    with patch("hybrid_agent.features.sentiment.urllib.request.urlopen", return_value=mock_resp) as mock_open:
+    with patch(
+        "hybrid_agent.features.sentiment.urllib.request.urlopen", return_value=mock_resp
+    ) as mock_open:
         scorer = LLMNewsImpactScorer(provider="ollama", model="qwen3:8b")
         res = scorer.score_articles("XAUUSD", articles, as_of=t_now)
 

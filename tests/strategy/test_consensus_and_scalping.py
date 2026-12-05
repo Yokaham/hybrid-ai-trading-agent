@@ -118,7 +118,9 @@ def test_scalping_htf_monte_carlo_and_profit_allocator() -> None:
 
     # Profit allocator sweeps crypto gains to stock assets and switches to SCALPING at threshold
     alloc = ProfitAllocator(
-        ProfitAllocationConfig(sweep_ratio=0.4, min_sweep_amount=100.0, scalping_asset_threshold=15_000.0),
+        ProfitAllocationConfig(
+            sweep_ratio=0.4, min_sweep_amount=100.0, scalping_asset_threshold=15_000.0
+        ),
         initial_equity=10_000.0,
     )
     d1 = alloc.evaluate(12_000.0)

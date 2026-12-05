@@ -7,7 +7,9 @@ from dataclasses import dataclass
 class ProfitAllocationConfig:
     """Rules for sweeping trading profits into long-term stock assets and switching to scalping."""
 
-    sweep_ratio: float = 0.40  # Sweep 40% of realized profit above high-water mark into stock reserve
+    sweep_ratio: float = (
+        0.40  # Sweep 40% of realized profit above high-water mark into stock reserve
+    )
     min_sweep_amount: float = 100.0
     scalping_asset_threshold: float = 25_000.0
 
@@ -26,7 +28,9 @@ class AllocationDecision:
 class ProfitAllocator:
     """Tracks realized profit sweeps from crypto/CFD trading into stock assets."""
 
-    def __init__(self, config: ProfitAllocationConfig | None = None, initial_equity: float = 10_000.0) -> None:
+    def __init__(
+        self, config: ProfitAllocationConfig | None = None, initial_equity: float = 10_000.0
+    ) -> None:
         self.config = config or ProfitAllocationConfig()
         self.high_water_equity = initial_equity
         self.stock_asset_reserve = 0.0

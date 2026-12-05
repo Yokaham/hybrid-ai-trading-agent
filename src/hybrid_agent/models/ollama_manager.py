@@ -37,7 +37,7 @@ class OllamaLifecycleManager:
         try:
             req = urllib.request.Request(f"{self.base_url}/api/tags")
             with urllib.request.urlopen(req, timeout=1.5) as resp:
-                return resp.status == 200
+                return bool(resp.status == 200)
         except Exception:  # noqa: BLE001
             return False
 
@@ -114,7 +114,7 @@ class OllamaLifecycleManager:
                 headers={"Content-Type": "application/json"},
             )
             with urllib.request.urlopen(req, timeout=60.0) as resp:
-                return resp.status == 200
+                return bool(resp.status == 200)
         except Exception as exc:  # noqa: BLE001
             logger.warning("Ollama warmup failed for %s: %s", target, exc)
             return False

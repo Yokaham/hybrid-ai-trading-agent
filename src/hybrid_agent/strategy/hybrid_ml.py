@@ -78,7 +78,10 @@ class HybridAIStrategy(BaseStrategy):
             if not (no_news and self.allow_neutral_when_no_news):
                 if sig.side == OrderSide.BUY and ctx.sentiment_score < self.min_sentiment_for_long:
                     return None
-                if sig.side == OrderSide.SELL and ctx.sentiment_score > self.max_sentiment_for_short:
+                if (
+                    sig.side == OrderSide.SELL
+                    and ctx.sentiment_score > self.max_sentiment_for_short
+                ):
                     return None
         else:
             if sig.side == OrderSide.BUY and ctx.sentiment_score < -0.35:
@@ -113,7 +116,9 @@ class HybridAIStrategy(BaseStrategy):
         return StrategySignal(
             symbol=sig.symbol,
             timestamp=sig.timestamp,
-            direction=sig.direction if sig.direction != SignalDirection.FLAT else SignalDirection.FLAT,
+            direction=sig.direction
+            if sig.direction != SignalDirection.FLAT
+            else SignalDirection.FLAT,
             confidence=min(1.0, sig.confidence + (0.15 if ml_prob is not None else 0.0)),
             side=sig.side,
             entry_price=sig.entry_price,

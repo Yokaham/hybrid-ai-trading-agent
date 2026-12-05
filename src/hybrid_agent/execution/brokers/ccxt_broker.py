@@ -38,7 +38,7 @@ class CCXTBroker(BaseBroker):
     def _get_exchange(self) -> Any:
         if self._exchange is None:
             try:
-                import ccxt  # type: ignore[import-not-found]
+                import ccxt
             except ImportError as exc:
                 raise ImportError(
                     "ccxt package is required for CCXTBroker. Install with: pip install ccxt"

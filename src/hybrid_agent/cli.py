@@ -139,7 +139,9 @@ def main(argv: list[str] | None = None) -> int:
             articles = list(yahoo_news.fetch_news(sym, limit=25))
             if args.with_gdelt:
                 try:
-                    articles.extend(gdelt.fetch_historical_news(sym, start=start, end=end, limit=100))
+                    articles.extend(
+                        gdelt.fetch_historical_news(sym, start=start, end=end, limit=100)
+                    )
                 except Exception as exc:  # noqa: BLE001
                     print(f"[WARN] GDELT fetch skipped for {sym}: {exc}")
             rich_tl = timeline_builder.build_rich_timeline(sym, bars, articles)
@@ -177,7 +179,9 @@ def main(argv: list[str] | None = None) -> int:
             if args.with_news:
                 articles = YahooNewsProvider().fetch_news(args.symbol, limit=25)
                 sentiment_map = SentimentTimelineBuilder().build(args.symbol, bars, articles)
-            metrics = BacktestRunner(cfg, HybridAIStrategy(ml_model=_load_default_ml_model(args.symbol)), spec).run(bars, sentiment_map)
+            metrics = BacktestRunner(
+                cfg, HybridAIStrategy(ml_model=_load_default_ml_model(args.symbol)), spec
+            ).run(bars, sentiment_map)
             print(
                 f"[{metrics.symbol}] Bars={metrics.total_bars} Fills={metrics.total_fills} "
                 f"Closed={metrics.closed_trades} WinRate={metrics.win_rate:.1%} "
@@ -230,7 +234,9 @@ def main(argv: list[str] | None = None) -> int:
                 sentiment_scorer=scorer,
                 timeframe=tf,
             )
-            agent.run_loop(list(specs), poll_seconds=args.poll_seconds, max_iterations=args.iterations)
+            agent.run_loop(
+                list(specs), poll_seconds=args.poll_seconds, max_iterations=args.iterations
+            )
         finally:
             mt5_broker.disconnect()
     else:

@@ -9,7 +9,7 @@ from typing import Any
 
 from hybrid_agent.app.desktop import AccountLinkParams, BotController
 from hybrid_agent.config.settings import AppSettings
-from hybrid_agent.core.models import Timeframe
+from hybrid_agent.core.models import Position, Timeframe
 from hybrid_agent.execution.live_runner import LiveTradingAgent
 from hybrid_agent.models import (
     ExperienceStore,
@@ -206,7 +206,8 @@ class WebBotRuntime:
                 self.logs = self.logs[-200:]
 
     def state_dict(self) -> dict[str, Any]:
-        eq, positions = (0.0, [])
+        eq: float = 0.0
+        positions: list[Position] = []
         try:
             eq, positions = self.controller.get_snapshot()
         except Exception as exc:  # noqa: BLE001
@@ -254,7 +255,9 @@ class WebBotRuntime:
             return {"ok": True}
 
         self._stop_event.clear()
-        self.bot_status = f"Account: Connected ({self.controller.broker_type.upper()}) | Bot: INITIALIZING"
+        self.bot_status = (
+            f"Account: Connected ({self.controller.broker_type.upper()}) | Bot: INITIALIZING"
+        )
         symbols = list(self.controller.specs.keys())
 
         def loop() -> None:
@@ -269,11 +272,15 @@ class WebBotRuntime:
                 try:
                     ml_model, rep = mgr.get_or_train(symbols[0])
                     if rep is not None:
-                        self.log(f"Trained {symbols[0]} model ({rep.device_used}): val={rep.val_accuracy:.1%}")
+                        self.log(
+                            f"Trained {symbols[0]} model ({rep.device_used}): val={rep.val_accuracy:.1%}"
+                        )
                 except Exception as exc:  # noqa: BLE001
                     self.log(f"Auto-train skipped: {exc}")
 
-            risk = RiskEngine(settings=AppSettings(), converter=SimpleFixedRateConverter({"USD": 1.0}))
+            risk = RiskEngine(
+                settings=AppSettings(), converter=SimpleFixedRateConverter({"USD": 1.0})
+            )
             strat = HybridAIStrategy(base_strategy=TrendMomentumStrategy(), ml_model=ml_model)
             assert self.controller.broker is not None
             agent = LiveTradingAgent(
@@ -286,7 +293,9 @@ class WebBotRuntime:
                 experience_store=ExperienceStore(),
                 timeframe=Timeframe.from_string(timeframe_str),
             )
-            self.bot_status = f"Account: Connected ({self.controller.broker_type.upper()}) | Bot: RUNNING"
+            self.bot_status = (
+                f"Account: Connected ({self.controller.broker_type.upper()}) | Bot: RUNNING"
+            )
             self.log(f"Hybrid Bot RUNNING on {symbols}")
             while not self._stop_event.is_set():
                 try:
@@ -303,7 +312,9 @@ class WebBotRuntime:
     def stop_bot(self) -> dict[str, Any]:
         self._stop_event.set()
         if self.controller.broker is not None:
-            self.bot_status = f"Account: Connected ({self.controller.broker_type.upper()}) | Bot: Stopped"
+            self.bot_status = (
+                f"Account: Connected ({self.controller.broker_type.upper()}) | Bot: Stopped"
+            )
         self.log("Bot stopped.")
         return {"ok": True}
 
@@ -367,7 +378,9 @@ def make_handler(runtime: WebBotRuntime) -> type[BaseHTTPRequestHandler]:
                     res, arts = runtime.controller.fetch_and_score_news(
                         str(payload.get("symbol", "XAUUSD"))
                     )
-                    lines = [f"Sentiment={res.score:+.2f} (conf={res.confidence:.2f}, n={res.article_count})"]
+                    lines = [
+                        f"Sentiment={res.score:+.2f} (conf={res.confidence:.2f}, n={res.article_count})"
+                    ]
                     lines.extend(f"- {a.title}" for a in arts[:8])
                     self._send_json(200, {"report": "\n".join(lines)})
                 else:

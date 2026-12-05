@@ -68,7 +68,9 @@ def test_clock_backward_advancement_rejected() -> None:
     clock = SimulationClock(t0)
 
     earlier = t0 - timedelta(seconds=1)
-    with pytest.raises(TemporalOrderViolationError, match="Cannot advance SimulationClock backward"):
+    with pytest.raises(
+        TemporalOrderViolationError, match="Cannot advance SimulationClock backward"
+    ):
         clock.advance_to(earlier)
 
     # Verify time was not corrupted
@@ -80,7 +82,9 @@ def test_clock_reinitialization_backward_rejected() -> None:
     clock = SimulationClock(t0)
 
     earlier = t0 - timedelta(minutes=1)
-    with pytest.raises(TemporalOrderViolationError, match="Cannot re-initialize SimulationClock backward"):
+    with pytest.raises(
+        TemporalOrderViolationError, match="Cannot re-initialize SimulationClock backward"
+    ):
         clock.initialize(earlier)
 
 

@@ -52,7 +52,7 @@ class MT5Broker(BaseBroker):
     def _get_client(self) -> Any:
         if self._mt5 is None:
             try:
-                import MetaTrader5 as mt5  # type: ignore[import-not-found]
+                import MetaTrader5 as mt5
             except ImportError as exc:
                 raise ImportError(
                     "MetaTrader5 package is required for MT5Broker. "
@@ -219,9 +219,7 @@ class MT5Broker(BaseBroker):
             price = float(order.limit_price)
 
         order_type_val = (
-            getattr(mt5, "ORDER_TYPE_BUY", 0)
-            if is_buy
-            else getattr(mt5, "ORDER_TYPE_SELL", 1)
+            getattr(mt5, "ORDER_TYPE_BUY", 0) if is_buy else getattr(mt5, "ORDER_TYPE_SELL", 1)
         )
         action = getattr(mt5, "TRADE_ACTION_DEAL", 1)
         filling = getattr(mt5, "ORDER_FILLING_IOC", 1)

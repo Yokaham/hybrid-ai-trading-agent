@@ -34,7 +34,9 @@ def test_bot_controller_links_mt5_demo_and_paper_accounts() -> None:
     )
 
     eq_mt5 = ctrl.link_account(
-        AccountLinkParams(broker_type="mt5", login=1001, server="XMGlobal-MT5 5", require_demo=True),
+        AccountLinkParams(
+            broker_type="mt5", login=1001, server="XMGlobal-MT5 5", require_demo=True
+        ),
         symbols=["XAUUSD"],
         mt5_client=mock_mt5,
     )

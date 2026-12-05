@@ -57,7 +57,9 @@ def test_web_bot_runtime_connect_and_state() -> None:
 
 def test_bot_controller_supports_alpaca_and_ccxt() -> None:
     ctrl = BotController()
-    with patch("hybrid_agent.execution.brokers.alpaca.AlpacaBroker.get_equity", return_value=12_345.0):
+    with patch(
+        "hybrid_agent.execution.brokers.alpaca.AlpacaBroker.get_equity", return_value=12_345.0
+    ):
         eq = ctrl.link_account(
             AccountLinkParams(broker_type="alpaca", api_key="k", api_secret="s"),
             symbols=["AAPL"],

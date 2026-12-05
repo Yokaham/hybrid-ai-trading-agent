@@ -94,10 +94,18 @@ def test_deterministic_priority_ordering_at_same_timestamp(queue: EventQueue) ->
     t0 = datetime(2026, 1, 1, 9, 30, tzinfo=UTC)
 
     # Enqueue events at the same timestamp in arbitrary priority order
-    queue.enqueue(DummyCustomEvent(timestamp=t0, name="p8"), priority=EventPriority.PORTFOLIO_MARK_TO_MARKET)
-    queue.enqueue(DummyCustomEvent(timestamp=t0, name="p1"), priority=EventPriority.MARKET_BAR_CLOSED)
-    queue.enqueue(DummyCustomEvent(timestamp=t0, name="p5"), priority=EventPriority.MARKET_BAR_OPENED)
-    queue.enqueue(DummyCustomEvent(timestamp=t0, name="p3"), priority=EventPriority.ORDER_PROPOSAL_RISK)
+    queue.enqueue(
+        DummyCustomEvent(timestamp=t0, name="p8"), priority=EventPriority.PORTFOLIO_MARK_TO_MARKET
+    )
+    queue.enqueue(
+        DummyCustomEvent(timestamp=t0, name="p1"), priority=EventPriority.MARKET_BAR_CLOSED
+    )
+    queue.enqueue(
+        DummyCustomEvent(timestamp=t0, name="p5"), priority=EventPriority.MARKET_BAR_OPENED
+    )
+    queue.enqueue(
+        DummyCustomEvent(timestamp=t0, name="p3"), priority=EventPriority.ORDER_PROPOSAL_RISK
+    )
 
     # Must pop strictly in ascending priority order (1, 3, 5, 8)
     assert queue.pop().priority == 1
@@ -109,9 +117,15 @@ def test_deterministic_priority_ordering_at_same_timestamp(queue: EventQueue) ->
 def test_fifo_ordering_at_identical_timestamp_and_priority(queue: EventQueue) -> None:
     t0 = datetime(2026, 1, 1, 9, 30, tzinfo=UTC)
 
-    e1 = queue.enqueue(DummyCustomEvent(timestamp=t0, name="first"), priority=EventPriority.STRATEGY_EVALUATION)
-    e2 = queue.enqueue(DummyCustomEvent(timestamp=t0, name="second"), priority=EventPriority.STRATEGY_EVALUATION)
-    e3 = queue.enqueue(DummyCustomEvent(timestamp=t0, name="third"), priority=EventPriority.STRATEGY_EVALUATION)
+    e1 = queue.enqueue(
+        DummyCustomEvent(timestamp=t0, name="first"), priority=EventPriority.STRATEGY_EVALUATION
+    )
+    e2 = queue.enqueue(
+        DummyCustomEvent(timestamp=t0, name="second"), priority=EventPriority.STRATEGY_EVALUATION
+    )
+    e3 = queue.enqueue(
+        DummyCustomEvent(timestamp=t0, name="third"), priority=EventPriority.STRATEGY_EVALUATION
+    )
 
     # Monotonic sequence IDs
     assert e1.sequence_id < e2.sequence_id < e3.sequence_id
@@ -158,12 +172,16 @@ def test_non_base_event_rejected(queue: EventQueue) -> None:
 # Same-Priority Dispatch Contract Tests
 # ==============================================================================
 
+
 def test_same_priority_downstream_event_acceptance(queue: EventQueue) -> None:
     """Same-timestamp events generated at the currently executing priority are accepted."""
     t0 = datetime(2026, 1, 1, 9, 30, tzinfo=UTC)
 
     # Dispatch Priority 2
-    queue.enqueue(DummyCustomEvent(timestamp=t0, name="eval_initial"), priority=EventPriority.STRATEGY_EVALUATION)
+    queue.enqueue(
+        DummyCustomEvent(timestamp=t0, name="eval_initial"),
+        priority=EventPriority.STRATEGY_EVALUATION,
+    )
     popped = queue.pop()
     assert popped.priority == EventPriority.STRATEGY_EVALUATION
 
@@ -188,15 +206,24 @@ def test_fifo_ordering_preexisting_and_dispatch_generated_same_priority(queue: E
     t0 = datetime(2026, 1, 1, 9, 30, tzinfo=UTC)
 
     # Pre-enqueue two events at Priority 3
-    queue.enqueue(DummyCustomEvent(timestamp=t0, name="p3_preexisting_A"), priority=EventPriority.ORDER_PROPOSAL_RISK)
-    queue.enqueue(DummyCustomEvent(timestamp=t0, name="p3_preexisting_B"), priority=EventPriority.ORDER_PROPOSAL_RISK)
+    queue.enqueue(
+        DummyCustomEvent(timestamp=t0, name="p3_preexisting_A"),
+        priority=EventPriority.ORDER_PROPOSAL_RISK,
+    )
+    queue.enqueue(
+        DummyCustomEvent(timestamp=t0, name="p3_preexisting_B"),
+        priority=EventPriority.ORDER_PROPOSAL_RISK,
+    )
 
     # Pop event A
     pop_a = queue.pop()
     assert isinstance(pop_a.event, DummyCustomEvent) and pop_a.event.name == "p3_preexisting_A"
 
     # During dispatch of A, enqueue a new Priority 3 event C
-    queue.enqueue(DummyCustomEvent(timestamp=t0, name="p3_generated_C"), priority=EventPriority.ORDER_PROPOSAL_RISK)
+    queue.enqueue(
+        DummyCustomEvent(timestamp=t0, name="p3_generated_C"),
+        priority=EventPriority.ORDER_PROPOSAL_RISK,
+    )
 
     # Strict FIFO: pre-existing B must execute before dispatch-generated C
     pop_b = queue.pop()
@@ -212,14 +239,26 @@ def test_multiple_same_priority_events_generated_during_one_dispatch(queue: Even
     """Multiple events generated at the current priority during dispatch are ordered by monotonic sequence IDs."""
     t0 = datetime(2026, 1, 1, 9, 30, tzinfo=UTC)
 
-    queue.enqueue(DummyCustomEvent(timestamp=t0, name="trigger"), priority=EventPriority.ORDER_SUBMISSION_RESERVATION)
+    queue.enqueue(
+        DummyCustomEvent(timestamp=t0, name="trigger"),
+        priority=EventPriority.ORDER_SUBMISSION_RESERVATION,
+    )
     trigger = queue.pop()
     assert trigger.priority == EventPriority.ORDER_SUBMISSION_RESERVATION
 
     # Generate 3 events at Priority 4 during dispatch
-    d1 = queue.enqueue(DummyCustomEvent(timestamp=t0, name="sub_1"), priority=EventPriority.ORDER_SUBMISSION_RESERVATION)
-    d2 = queue.enqueue(DummyCustomEvent(timestamp=t0, name="sub_2"), priority=EventPriority.ORDER_SUBMISSION_RESERVATION)
-    d3 = queue.enqueue(DummyCustomEvent(timestamp=t0, name="sub_3"), priority=EventPriority.ORDER_SUBMISSION_RESERVATION)
+    d1 = queue.enqueue(
+        DummyCustomEvent(timestamp=t0, name="sub_1"),
+        priority=EventPriority.ORDER_SUBMISSION_RESERVATION,
+    )
+    d2 = queue.enqueue(
+        DummyCustomEvent(timestamp=t0, name="sub_2"),
+        priority=EventPriority.ORDER_SUBMISSION_RESERVATION,
+    )
+    d3 = queue.enqueue(
+        DummyCustomEvent(timestamp=t0, name="sub_3"),
+        priority=EventPriority.ORDER_SUBMISSION_RESERVATION,
+    )
 
     assert trigger.sequence_id < d1.sequence_id < d2.sequence_id < d3.sequence_id
 
@@ -236,7 +275,9 @@ def test_rejection_of_lower_priority_retroactive_events(queue: EventQueue) -> No
     """When priority P is active at timestamp T, all priorities < P are rejected; priorities >= P are accepted."""
     t0 = datetime(2026, 1, 1, 9, 30, tzinfo=UTC)
 
-    queue.enqueue(DummyCustomEvent(timestamp=t0, name="opened"), priority=EventPriority.MARKET_BAR_OPENED)  # Priority 5
+    queue.enqueue(
+        DummyCustomEvent(timestamp=t0, name="opened"), priority=EventPriority.MARKET_BAR_OPENED
+    )  # Priority 5
     popped = queue.pop()
     assert popped.priority == EventPriority.MARKET_BAR_OPENED
 
@@ -247,7 +288,9 @@ def test_rejection_of_lower_priority_retroactive_events(queue: EventQueue) -> No
 
     # Equal and higher priorities (5, 6, 7, 8) must all be accepted at timestamp t0
     for higher_p in [5, 6, 7, 8]:
-        item = queue.enqueue(DummyCustomEvent(timestamp=t0, name=f"valid_{higher_p}"), priority=higher_p)
+        item = queue.enqueue(
+            DummyCustomEvent(timestamp=t0, name=f"valid_{higher_p}"), priority=higher_p
+        )
         assert item.priority == higher_p
 
 
@@ -257,9 +300,14 @@ def test_priority_reset_at_next_timestamp_allows_full_priority_range(queue: Even
     t1 = datetime(2026, 1, 1, 9, 35, tzinfo=UTC)
 
     # Run up to Priority 8 at t0
-    queue.enqueue(DummyCustomEvent(timestamp=t0, name="p8_t0"), priority=EventPriority.PORTFOLIO_MARK_TO_MARKET)
+    queue.enqueue(
+        DummyCustomEvent(timestamp=t0, name="p8_t0"),
+        priority=EventPriority.PORTFOLIO_MARK_TO_MARKET,
+    )
     # Enqueue Priority 1 for next timestamp t1
-    queue.enqueue(DummyCustomEvent(timestamp=t1, name="p1_t1"), priority=EventPriority.MARKET_BAR_CLOSED)
+    queue.enqueue(
+        DummyCustomEvent(timestamp=t1, name="p1_t1"), priority=EventPriority.MARKET_BAR_CLOSED
+    )
 
     # Pop t0 Priority 8
     item0 = queue.pop()
@@ -280,6 +328,7 @@ def test_priority_reset_at_next_timestamp_allows_full_priority_range(queue: Even
 # ==============================================================================
 # Sequence ID Bounds & Overflow Protection Tests
 # ==============================================================================
+
 
 def test_sequence_id_bounds_and_overflow_protection(queue: EventQueue) -> None:
     """Sequence IDs must be strictly bounded in [0, 2**64 - 1] and raise on overflow."""
@@ -302,6 +351,7 @@ def test_sequence_id_bounds_and_overflow_protection(queue: EventQueue) -> None:
 # ==============================================================================
 # Critical Boundary-Ordering & Zero-Latency Execution Sequence Tests
 # ==============================================================================
+
 
 def test_critical_zero_latency_boundary_sequence(queue: EventQueue) -> None:
     """Exact demonstration of the zero-latency boundary sequence at timestamp T.
@@ -497,7 +547,9 @@ def test_order_submitted_after_open_event_cannot_execute_retrospectively(queue: 
         created_at=t_boundary,
         updated_at=t_boundary,
     )
-    late_submission = OrderSubmittedEvent(timestamp=t_boundary, order=order, submission_time=t_boundary)
+    late_submission = OrderSubmittedEvent(
+        timestamp=t_boundary, order=order, submission_time=t_boundary
+    )
     with pytest.raises(RetroactiveEventError, match="Retroactive event violation"):
         queue.enqueue(late_submission, priority=EventPriority.ORDER_SUBMISSION_RESERVATION)
 

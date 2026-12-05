@@ -61,8 +61,24 @@ _MACRO_QUERY_MAP: dict[str, str] = {
 }
 
 _EQUITY_ECOSYSTEM_MAP: dict[str, tuple[str, ...]] = {
-    "AAPL": ("Apple", "TSMC", "Foxconn", "Samsung", "smartphone supply chain", "antitrust", "tariffs"),
-    "MSFT": ("Microsoft", "OpenAI", "Azure", "cloud competition", "AWS", "Google Cloud", "antitrust"),
+    "AAPL": (
+        "Apple",
+        "TSMC",
+        "Foxconn",
+        "Samsung",
+        "smartphone supply chain",
+        "antitrust",
+        "tariffs",
+    ),
+    "MSFT": (
+        "Microsoft",
+        "OpenAI",
+        "Azure",
+        "cloud competition",
+        "AWS",
+        "Google Cloud",
+        "antitrust",
+    ),
     "NVDA": ("Nvidia", "TSMC", "SK Hynix", "AMD", "Intel", "AI chip export ban", "data center"),
     "TSLA": ("Tesla", "CATL", "Panasonic", "lithium", "BYD", "EV subsidy", "auto tariffs"),
     "AMZN": ("Amazon", "AWS", "Walmart", "logistics", "antitrust", "consumer spending"),
@@ -205,16 +221,15 @@ class YahooNewsProvider(BaseNewsProvider):
     @staticmethod
     def _parse_item(symbol: str, item: dict[str, Any]) -> NewsArticle | None:
         # Handle both nested yfinance >= 0.2.50 (`content` key) and flat legacy dict
-        content = item.get("content") if isinstance(item.get("content"), dict) else item
+        raw_content = item.get("content")
+        content: dict[str, Any] = raw_content if isinstance(raw_content, dict) else item
         title = str(content.get("title") or "").strip()
         if not title:
             return None
 
         summary = str(content.get("summary") or content.get("description") or "").strip()
         pub_raw = (
-            content.get("pubDate")
-            or content.get("displayTime")
-            or item.get("providerPublishTime")
+            content.get("pubDate") or content.get("displayTime") or item.get("providerPublishTime")
         )
         published_at = _parse_datetime_utc(pub_raw)
         if published_at is None:
@@ -234,9 +249,9 @@ class YahooNewsProvider(BaseNewsProvider):
 
         raw_id = str(item.get("id") or item.get("uuid") or content.get("id") or "").strip()
         if not raw_id:
-            raw_id = hashlib.sha256(f"{symbol}:{title}:{published_at.isoformat()}".encode()).hexdigest()[
-                :16
-            ]
+            raw_id = hashlib.sha256(
+                f"{symbol}:{title}:{published_at.isoformat()}".encode()
+            ).hexdigest()[:16]
 
         return NewsArticle(
             article_id=raw_id,
@@ -253,9 +268,7 @@ class YahooNewsProvider(BaseNewsProvider):
 class RssNewsProvider(BaseNewsProvider):
     """Zero-dependency RSS news fetcher (e.g., Google News RSS for any market/ticker)."""
 
-    DEFAULT_URL_TEMPLATE = (
-        "https://news.google.com/rss/search?q={query}&hl=en-US&gl=US&ceid=US:en"
-    )
+    DEFAULT_URL_TEMPLATE = "https://news.google.com/rss/search?q={query}&hl=en-US&gl=US&ceid=US:en"
 
     def __init__(
         self,
@@ -274,7 +287,9 @@ class RssNewsProvider(BaseNewsProvider):
             return []
         clean_symbol = symbol.strip().upper()
         query = urllib.parse.quote_plus(f"{clean_symbol} market")
-        feed_url = self.url_template.format(query=query, symbol=urllib.parse.quote_plus(clean_symbol))
+        feed_url = self.url_template.format(
+            query=query, symbol=urllib.parse.quote_plus(clean_symbol)
+        )
 
         try:
             req = urllib.request.Request(
@@ -284,7 +299,9 @@ class RssNewsProvider(BaseNewsProvider):
             with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
                 xml_bytes = resp.read()
         except Exception as exc:
-            raise ProviderConnectionError(f"Failed to fetch RSS news from '{feed_url}': {exc}") from exc
+            raise ProviderConnectionError(
+                f"Failed to fetch RSS news from '{feed_url}': {exc}"
+            ) from exc
 
         return self.parse_rss_xml(clean_symbol, xml_bytes, limit=limit)
 
@@ -306,12 +323,15 @@ class RssNewsProvider(BaseNewsProvider):
             summary = (elem.findtext("description") or "").strip()
             source_elem = elem.find("source")
             publisher = (
-                source_elem.text.strip()
-                if source_elem is not None and source_elem.text
-                else "RSS"
+                source_elem.text.strip() if source_elem is not None and source_elem.text else "RSS"
             )
             guid = (elem.findtext("guid") or "").strip()
-            article_id = guid or hashlib.sha256(f"{symbol}:{title}:{pub_dt.isoformat()}".encode()).hexdigest()[:16]
+            article_id = (
+                guid
+                or hashlib.sha256(f"{symbol}:{title}:{pub_dt.isoformat()}".encode()).hexdigest()[
+                    :16
+                ]
+            )
 
             articles.append(
                 NewsArticle(
@@ -384,7 +404,9 @@ class HistoricalGDELTNewsProvider(BaseNewsProvider):
             with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
                 payload = json.loads(resp.read().decode("utf-8", errors="replace"))
         except Exception as exc:
-            raise ProviderConnectionError(f"Failed to fetch GDELT news for '{symbol}': {exc}") from exc
+            raise ProviderConnectionError(
+                f"Failed to fetch GDELT news for '{symbol}': {exc}"
+            ) from exc
 
         return self.parse_gdelt_json(clean_symbol, payload)
 
@@ -410,7 +432,9 @@ class HistoricalGDELTNewsProvider(BaseNewsProvider):
 
             url = str(item.get("url") or "").strip()
             publisher = str(item.get("domain") or "GDELT").strip()
-            article_id = hashlib.sha256(f"{symbol}:{title}:{published_at.isoformat()}".encode()).hexdigest()[:16]
+            article_id = hashlib.sha256(
+                f"{symbol}:{title}:{published_at.isoformat()}".encode()
+            ).hexdigest()[:16]
             articles.append(
                 NewsArticle(
                     article_id=article_id,

@@ -256,7 +256,7 @@ class LLMNewsImpactScorer(BaseSentimentScorer):
         try:
             req = urllib.request.Request(f"{self.ollama_url}/api/tags")
             with urllib.request.urlopen(req, timeout=1.0) as resp:
-                return resp.status == 200
+                return bool(resp.status == 200)
         except Exception:  # noqa: BLE001
             return False
 
@@ -265,11 +265,15 @@ class LLMNewsImpactScorer(BaseSentimentScorer):
             return ("ollama", "")
         if self.provider == "auto" and self.api_key is None and self._is_ollama_available():
             return ("ollama", "")
-        if self.provider == "gemini" or (self.provider == "auto" and (self.api_key or os.getenv("GEMINI_API_KEY"))):
+        if self.provider == "gemini" or (
+            self.provider == "auto" and (self.api_key or os.getenv("GEMINI_API_KEY"))
+        ):
             key = self.api_key or os.getenv("GEMINI_API_KEY", "")
             if key:
                 return ("gemini", key)
-        if self.provider == "openai" or (self.provider == "auto" and (self.api_key or os.getenv("OPENAI_API_KEY"))):
+        if self.provider == "openai" or (
+            self.provider == "auto" and (self.api_key or os.getenv("OPENAI_API_KEY"))
+        ):
             key = self.api_key or os.getenv("OPENAI_API_KEY", "")
             if key:
                 return ("openai", key)
@@ -288,7 +292,11 @@ class LLMNewsImpactScorer(BaseSentimentScorer):
     ) -> SentimentResult:
         as_of_utc = validate_utc_timestamp(as_of)
         base_res = self.fallback.score_articles(
-            symbol, articles, as_of_utc, lookback_hours=lookback_hours, half_life_hours=half_life_hours
+            symbol,
+            articles,
+            as_of_utc,
+            lookback_hours=lookback_hours,
+            half_life_hours=half_life_hours,
         )
         if base_res.article_count == 0:
             return base_res
@@ -367,7 +375,9 @@ class LLMNewsImpactScorer(BaseSentimentScorer):
                     },
                 }
             ).encode("utf-8")
-            req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+            req = urllib.request.Request(
+                url, data=body, headers={"Content-Type": "application/json"}
+            )
             with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
                 data: dict[str, Any] = json.loads(resp.read().decode("utf-8"))
             raw_text = data["message"]["content"]
@@ -375,7 +385,9 @@ class LLMNewsImpactScorer(BaseSentimentScorer):
             model_name = self.model or "gemini-2.0-flash"
             url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
             body = json.dumps({"contents": [{"parts": [{"text": prompt}]}]}).encode("utf-8")
-            req = urllib.request.Request(url, data=body, headers={"Content-Type": "application/json"})
+            req = urllib.request.Request(
+                url, data=body, headers={"Content-Type": "application/json"}
+            )
             with urllib.request.urlopen(req, timeout=self.timeout_seconds) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
             raw_text = data["candidates"][0]["content"]["parts"][0]["text"]

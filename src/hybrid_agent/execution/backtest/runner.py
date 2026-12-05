@@ -236,7 +236,9 @@ class BacktestRunner:
                 day_open_equity = max(1e-9, equity)
 
             daily_loss_pct = max(0.0, (day_open_equity - equity) / day_open_equity)
-            current_dd_frac = max(0.0, (peak_equity - equity) / peak_equity) if peak_equity > 0 else 0.0
+            current_dd_frac = (
+                max(0.0, (peak_equity - equity) / peak_equity) if peak_equity > 0 else 0.0
+            )
 
             # 3. Evaluate strategy on closed bar (resting order becomes eligible on NEXT bar)
             sentiment = (sentiment_by_time or {}).get(bar.end_time, 0.0)

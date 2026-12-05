@@ -56,8 +56,16 @@ class ChartFeatureExtractor:
             feats["body_ratio"] = (c - o) / bar_range
             feats["upper_wick_ratio"] = upper_wick / bar_range
             feats["lower_wick_ratio"] = lower_wick / bar_range
-            feats["is_pin_bar_bull"] = 1.0 if (lower_wick > 2.0 * max(body, 1e-9) and upper_wick < 0.25 * bar_range) else 0.0
-            feats["is_pin_bar_bear"] = 1.0 if (upper_wick > 2.0 * max(body, 1e-9) and lower_wick < 0.25 * bar_range) else 0.0
+            feats["is_pin_bar_bull"] = (
+                1.0
+                if (lower_wick > 2.0 * max(body, 1e-9) and upper_wick < 0.25 * bar_range)
+                else 0.0
+            )
+            feats["is_pin_bar_bear"] = (
+                1.0
+                if (upper_wick > 2.0 * max(body, 1e-9) and lower_wick < 0.25 * bar_range)
+                else 0.0
+            )
         else:
             feats["body_ratio"] = 0.0
             feats["upper_wick_ratio"] = 0.0
@@ -69,9 +77,19 @@ class ChartFeatureExtractor:
         bull_engulf = 0.0
         bear_engulf = 0.0
         if self._prev_open is not None and self._prev_close is not None:
-            if self._prev_close < self._prev_open and c > o and c >= self._prev_open and o <= self._prev_close:
+            if (
+                self._prev_close < self._prev_open
+                and c > o
+                and c >= self._prev_open
+                and o <= self._prev_close
+            ):
                 bull_engulf = 1.0
-            if self._prev_close > self._prev_open and c < o and c <= self._prev_open and o >= self._prev_close:
+            if (
+                self._prev_close > self._prev_open
+                and c < o
+                and c <= self._prev_open
+                and o >= self._prev_close
+            ):
                 bear_engulf = 1.0
         feats["is_bullish_engulfing"] = bull_engulf
         feats["is_bearish_engulfing"] = bear_engulf
@@ -107,7 +125,9 @@ class ChartFeatureExtractor:
             feats["ema20_to_sma50"] = (feats["ema_20"] - feats["sma_50"]) / feats["sma_50"]
             self._sma50_hist.append(feats["sma_50"])
             if len(self._sma50_hist) >= 5 and self._sma50_hist[0] > 0.0:
-                feats["sma50_slope"] = (self._sma50_hist[-1] - self._sma50_hist[0]) / self._sma50_hist[0]
+                feats["sma50_slope"] = (
+                    self._sma50_hist[-1] - self._sma50_hist[0]
+                ) / self._sma50_hist[0]
             else:
                 feats["sma50_slope"] = 0.0
 

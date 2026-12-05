@@ -4,7 +4,7 @@ import logging
 import time
 from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
-from typing import Protocol
+from typing import Protocol, runtime_checkable
 
 from hybrid_agent.core.constants import OrderStatus
 from hybrid_agent.core.models import Bar, InstrumentSpecification, Order, Timeframe
@@ -23,6 +23,7 @@ from hybrid_agent.strategy.scalping import compute_htf_trend
 logger = logging.getLogger(__name__)
 
 
+@runtime_checkable
 class BarFetchingBroker(Protocol):
     """Protocol for brokers capable of providing recent OHLCV bars."""
 
@@ -86,11 +87,11 @@ class LiveTradingAgent:
                 logger.warning("Skipping %s: no InstrumentSpecification registered", symbol)
                 continue
 
-            if not hasattr(self.broker, "get_latest_bars"):
+            if not isinstance(self.broker, BarFetchingBroker):
                 logger.warning("Broker does not implement get_latest_bars; skipping %s", symbol)
                 continue
 
-            bars: list[Bar] = self.broker.get_latest_bars(  # type: ignore[attr-defined]
+            bars: list[Bar] = self.broker.get_latest_bars(
                 symbol, self.timeframe, count=self.bar_lookback
             )
             if len(bars) < 55:
@@ -121,7 +122,9 @@ class LiveTradingAgent:
                     news_conf = res.confidence
                     news_count = res.article_count
                 except Exception as exc:  # noqa: BLE001
-                    logger.warning("News fetch failed for %s (%s); defaulting sentiment=0.0", symbol, exc)
+                    logger.warning(
+                        "News fetch failed for %s (%s); defaulting sentiment=0.0", symbol, exc
+                    )
 
             if self.experience_store is not None:
                 exp_feats = dict(features)

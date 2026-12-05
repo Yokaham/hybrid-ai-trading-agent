@@ -26,7 +26,10 @@ def test_ollama_manager_registers_and_warms_researcher_model(tmp_path: Path) -> 
     chat_resp.__enter__.return_value = chat_resp
 
     with (
-        patch("hybrid_agent.models.ollama_manager.urllib.request.urlopen", side_effect=[tags_resp, tags_resp, chat_resp]),
+        patch(
+            "hybrid_agent.models.ollama_manager.urllib.request.urlopen",
+            side_effect=[tags_resp, tags_resp, chat_resp],
+        ),
         patch("hybrid_agent.models.ollama_manager.subprocess.run") as mock_run,
     ):
         mock_run.return_value = MagicMock(returncode=0)

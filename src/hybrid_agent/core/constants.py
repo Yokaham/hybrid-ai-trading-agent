@@ -66,4 +66,3 @@ class UnsupportedValuationModelError(ValueError):
 
 class TemporalOrderViolationError(ValueError):
     """Raised when an event or clock movement violates chronological causality."""
-

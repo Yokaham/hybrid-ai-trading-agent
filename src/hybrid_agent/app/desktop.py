@@ -232,14 +232,38 @@ class TradingBotApp:
         style.configure("TFrame", background=self.BG)
         style.configure("Card.TFrame", background=self.CARD)
         style.configure("TLabel", background=self.BG, foreground=self.FG, font=("Segoe UI", 10))
-        style.configure("Card.TLabel", background=self.CARD, foreground=self.FG, font=("Segoe UI", 10))
-        style.configure("Title.TLabel", background=self.BG, foreground=self.ACCENT, font=("Segoe UI", 15, "bold"))
-        style.configure("KPI.TLabel", background=self.CARD, foreground=self.GREEN, font=("Segoe UI", 16, "bold"))
+        style.configure(
+            "Card.TLabel", background=self.CARD, foreground=self.FG, font=("Segoe UI", 10)
+        )
+        style.configure(
+            "Title.TLabel",
+            background=self.BG,
+            foreground=self.ACCENT,
+            font=("Segoe UI", 15, "bold"),
+        )
+        style.configure(
+            "KPI.TLabel", background=self.CARD, foreground=self.GREEN, font=("Segoe UI", 16, "bold")
+        )
         style.configure("TNotebook", background=self.BG, borderwidth=0)
         style.configure("TNotebook.Tab", background=self.CARD, foreground=self.FG, padding=(14, 8))
-        style.map("TNotebook.Tab", background=[("selected", self.ACCENT)], foreground=[("selected", "#0f172a")])
-        style.configure("Treeview", background=self.CARD, fieldbackground=self.CARD, foreground=self.FG, rowheight=26)
-        style.configure("Treeview.Heading", background="#334155", foreground=self.FG, font=("Segoe UI", 9, "bold"))
+        style.map(
+            "TNotebook.Tab",
+            background=[("selected", self.ACCENT)],
+            foreground=[("selected", "#0f172a")],
+        )
+        style.configure(
+            "Treeview",
+            background=self.CARD,
+            fieldbackground=self.CARD,
+            foreground=self.FG,
+            rowheight=26,
+        )
+        style.configure(
+            "Treeview.Heading",
+            background="#334155",
+            foreground=self.FG,
+            font=("Segoe UI", 9, "bold"),
+        )
 
     def _build_layout(self) -> None:
         header = ttk.Frame(self.root, padding=(16, 12))
@@ -270,15 +294,20 @@ class TradingBotApp:
         left = ttk.Frame(self.tab_account, style="Card.TFrame", padding=16)
         left.pack(side="left", fill="both", expand=True, padx=(0, 8))
 
-        ttk.Label(left, text="Link Broker / XM MT5 Account", style="Card.TLabel", font=("Segoe UI", 12, "bold")).grid(
-            row=0, column=0, columnspan=3, sticky="w", pady=(0, 12)
-        )
+        ttk.Label(
+            left,
+            text="Link Broker / XM MT5 Account",
+            style="Card.TLabel",
+            font=("Segoe UI", 12, "bold"),
+        ).grid(row=0, column=0, columnspan=3, sticky="w", pady=(0, 12))
 
         self.broker_var = tk.StringVar(value="mt5")
-        ttk.Label(left, text="Broker Mode:", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=4)
-        ttk.Combobox(left, textvariable=self.broker_var, values=["mt5", "paper"], state="readonly", width=28).grid(
-            row=1, column=1, sticky="w", pady=4
+        ttk.Label(left, text="Broker Mode:", style="Card.TLabel").grid(
+            row=1, column=0, sticky="w", pady=4
         )
+        ttk.Combobox(
+            left, textvariable=self.broker_var, values=["mt5", "paper"], state="readonly", width=28
+        ).grid(row=1, column=1, sticky="w", pady=4)
 
         self.login_var = tk.StringVar()
         self.password_var = tk.StringVar()
@@ -295,11 +324,15 @@ class TradingBotApp:
             ("Paper Starting Cash ($):", self.paper_cash_var, False),
         ]
         for idx, (label, var, secret) in enumerate(fields, start=2):
-            ttk.Label(left, text=label, style="Card.TLabel").grid(row=idx, column=0, sticky="w", pady=4)
+            ttk.Label(left, text=label, style="Card.TLabel").grid(
+                row=idx, column=0, sticky="w", pady=4
+            )
             entry = ttk.Entry(left, textvariable=var, width=31, show="*" if secret else "")
             entry.grid(row=idx, column=1, sticky="w", pady=4)
             if "terminal64" in label:
-                ttk.Button(left, text="Browse", command=self._browse_terminal).grid(row=idx, column=2, padx=6)
+                ttk.Button(left, text="Browse", command=self._browse_terminal).grid(
+                    row=idx, column=2, padx=6
+                )
 
         ttk.Checkbutton(
             left,
@@ -309,33 +342,51 @@ class TradingBotApp:
 
         btn_row = ttk.Frame(left, style="Card.TFrame")
         btn_row.grid(row=8, column=0, columnspan=3, sticky="w", pady=8)
-        ttk.Button(btn_row, text="Link & Connect Account", command=self._on_connect).pack(side="left", padx=(0, 8))
+        ttk.Button(btn_row, text="Link & Connect Account", command=self._on_connect).pack(
+            side="left", padx=(0, 8)
+        )
         ttk.Button(btn_row, text="Disconnect", command=self._on_disconnect).pack(side="left")
 
         right = ttk.Frame(self.tab_account, style="Card.TFrame", padding=16)
         right.pack(side="right", fill="both", expand=True, padx=(8, 0))
 
-        ttk.Label(right, text="Trading & Bot Settings", style="Card.TLabel", font=("Segoe UI", 12, "bold")).grid(
-            row=0, column=0, columnspan=2, sticky="w", pady=(0, 12)
-        )
+        ttk.Label(
+            right, text="Trading & Bot Settings", style="Card.TLabel", font=("Segoe UI", 12, "bold")
+        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 12))
 
         self.symbols_var = tk.StringVar(value="EURUSD, XAUUSD")
         self.timeframe_var = tk.StringVar(value="1h")
         self.poll_var = tk.StringVar(value="60")
         self.strategy_var = tk.StringVar(value="HybridAI (Tech + Trend + News)")
 
-        ttk.Label(right, text="Symbols (comma-separated):", style="Card.TLabel").grid(row=1, column=0, sticky="w", pady=4)
-        ttk.Entry(right, textvariable=self.symbols_var, width=30).grid(row=1, column=1, sticky="w", pady=4)
-
-        ttk.Label(right, text="Timeframe:", style="Card.TLabel").grid(row=2, column=0, sticky="w", pady=4)
-        ttk.Combobox(right, textvariable=self.timeframe_var, values=["1m", "5m", "15m", "1h", "4h", "1d"], state="readonly", width=27).grid(
-            row=2, column=1, sticky="w", pady=4
+        ttk.Label(right, text="Symbols (comma-separated):", style="Card.TLabel").grid(
+            row=1, column=0, sticky="w", pady=4
+        )
+        ttk.Entry(right, textvariable=self.symbols_var, width=30).grid(
+            row=1, column=1, sticky="w", pady=4
         )
 
-        ttk.Label(right, text="Poll Interval (seconds):", style="Card.TLabel").grid(row=3, column=0, sticky="w", pady=4)
-        ttk.Entry(right, textvariable=self.poll_var, width=30).grid(row=3, column=1, sticky="w", pady=4)
+        ttk.Label(right, text="Timeframe:", style="Card.TLabel").grid(
+            row=2, column=0, sticky="w", pady=4
+        )
+        ttk.Combobox(
+            right,
+            textvariable=self.timeframe_var,
+            values=["1m", "5m", "15m", "1h", "4h", "1d"],
+            state="readonly",
+            width=27,
+        ).grid(row=2, column=1, sticky="w", pady=4)
 
-        ttk.Label(right, text="Strategy:", style="Card.TLabel").grid(row=4, column=0, sticky="w", pady=4)
+        ttk.Label(right, text="Poll Interval (seconds):", style="Card.TLabel").grid(
+            row=3, column=0, sticky="w", pady=4
+        )
+        ttk.Entry(right, textvariable=self.poll_var, width=30).grid(
+            row=3, column=1, sticky="w", pady=4
+        )
+
+        ttk.Label(right, text="Strategy:", style="Card.TLabel").grid(
+            row=4, column=0, sticky="w", pady=4
+        )
         ttk.Combobox(
             right,
             textvariable=self.strategy_var,
@@ -346,9 +397,15 @@ class TradingBotApp:
 
         run_row = ttk.Frame(right, style="Card.TFrame")
         run_row.grid(row=5, column=0, columnspan=2, sticky="w", pady=16)
-        ttk.Button(run_row, text="Start Trading Bot", command=self._on_start_bot).pack(side="left", padx=(0, 8))
-        ttk.Button(run_row, text="Stop Bot", command=self._on_stop_bot).pack(side="left", padx=(0, 8))
-        ttk.Button(run_row, text="Run Single Cycle", command=self._on_single_cycle).pack(side="left")
+        ttk.Button(run_row, text="Start Trading Bot", command=self._on_start_bot).pack(
+            side="left", padx=(0, 8)
+        )
+        ttk.Button(run_row, text="Stop Bot", command=self._on_stop_bot).pack(
+            side="left", padx=(0, 8)
+        )
+        ttk.Button(run_row, text="Run Single Cycle", command=self._on_single_cycle).pack(
+            side="left"
+        )
 
     def _build_dashboard_tab(self) -> None:
         kpi_frame = ttk.Frame(self.tab_dashboard)
@@ -368,7 +425,9 @@ class TradingBotApp:
             ttk.Label(card, text=title, style="Card.TLabel", foreground=self.MUTED).pack(anchor="w")
             ttk.Label(card, textvariable=var, style="KPI.TLabel").pack(anchor="w", pady=(4, 0))
 
-        ttk.Button(kpi_frame, text="Refresh", command=self._refresh_dashboard).pack(side="right", padx=6)
+        ttk.Button(kpi_frame, text="Refresh", command=self._refresh_dashboard).pack(
+            side="right", padx=6
+        )
 
         cols = ("symbol", "side", "qty", "entry", "current", "sl", "pnl")
         self.pos_tree = ttk.Treeview(self.tab_dashboard, columns=cols, show="headings", height=8)
@@ -387,7 +446,12 @@ class TradingBotApp:
 
         ttk.Label(self.tab_dashboard, text="Live Execution & Analysis Log:").pack(anchor="w")
         self.log_box = scrolledtext.ScrolledText(
-            self.tab_dashboard, height=13, bg=self.CARD, fg=self.FG, insertbackground=self.FG, font=("Consolas", 9)
+            self.tab_dashboard,
+            height=13,
+            bg=self.CARD,
+            fg=self.FG,
+            insertbackground=self.FG,
+            font=("Consolas", 9),
         )
         self.log_box.pack(fill="both", expand=True, pady=(4, 0))
 
@@ -407,17 +471,29 @@ class TradingBotApp:
         ttk.Label(ctrl, text="Days:", style="Card.TLabel").grid(row=0, column=2, padx=6)
         ttk.Entry(ctrl, textvariable=self.bt_days_var, width=8).grid(row=0, column=3, padx=6)
         ttk.Label(ctrl, text="TF:", style="Card.TLabel").grid(row=0, column=4, padx=6)
-        ttk.Combobox(ctrl, textvariable=self.bt_tf_var, values=["5m", "15m", "1h", "1d"], width=8, state="readonly").grid(
-            row=0, column=5, padx=6
-        )
+        ttk.Combobox(
+            ctrl,
+            textvariable=self.bt_tf_var,
+            values=["5m", "15m", "1h", "1d"],
+            width=8,
+            state="readonly",
+        ).grid(row=0, column=5, padx=6)
         ttk.Label(ctrl, text="Cash ($):", style="Card.TLabel").grid(row=0, column=6, padx=6)
         ttk.Entry(ctrl, textvariable=self.bt_cash_var, width=10).grid(row=0, column=7, padx=6)
-        ttk.Checkbutton(ctrl, text="Use News Sentiment", variable=self.bt_news_var).grid(row=0, column=8, padx=8)
-        ttk.Button(ctrl, text="Run Backtest", command=self._on_run_backtest).grid(row=0, column=9, padx=6)
+        ttk.Checkbutton(ctrl, text="Use News Sentiment", variable=self.bt_news_var).grid(
+            row=0, column=8, padx=8
+        )
+        ttk.Button(ctrl, text="Run Backtest", command=self._on_run_backtest).grid(
+            row=0, column=9, padx=6
+        )
 
-        ttk.Label(ctrl, text="Optuna Trials:", style="Card.TLabel").grid(row=1, column=0, padx=6, pady=6)
+        ttk.Label(ctrl, text="Optuna Trials:", style="Card.TLabel").grid(
+            row=1, column=0, padx=6, pady=6
+        )
         ttk.Entry(ctrl, textvariable=self.bt_trials_var, width=12).grid(row=1, column=1, padx=6)
-        ttk.Button(ctrl, text="Optimize for Profit", command=self._on_run_optimize).grid(row=1, column=9, padx=6)
+        ttk.Button(ctrl, text="Optimize for Profit", command=self._on_run_optimize).grid(
+            row=1, column=9, padx=6
+        )
 
         self.bt_output = scrolledtext.ScrolledText(
             self.tab_backtest, bg=self.CARD, fg=self.FG, font=("Consolas", 10)
@@ -432,8 +508,15 @@ class TradingBotApp:
         self.news_score_var = tk.StringVar(value="Sentiment Score: --")
         ttk.Label(top, text="Symbol:", style="Card.TLabel").pack(side="left", padx=(0, 6))
         ttk.Entry(top, textvariable=self.news_symbol_var, width=16).pack(side="left", padx=(0, 10))
-        ttk.Button(top, text="Fetch & Score News", command=self._on_fetch_news).pack(side="left", padx=(0, 16))
-        ttk.Label(top, textvariable=self.news_score_var, style="Card.TLabel", font=("Segoe UI", 11, "bold")).pack(side="left")
+        ttk.Button(top, text="Fetch & Score News", command=self._on_fetch_news).pack(
+            side="left", padx=(0, 16)
+        )
+        ttk.Label(
+            top,
+            textvariable=self.news_score_var,
+            style="Card.TLabel",
+            font=("Segoe UI", 11, "bold"),
+        ).pack(side="left")
 
         cols = ("time", "publisher", "title")
         self.news_tree = ttk.Treeview(self.tab_news, columns=cols, show="headings")
@@ -471,7 +554,9 @@ class TradingBotApp:
             )
             symbols = [s.strip().upper() for s in self.symbols_var.get().split(",") if s.strip()]
             equity = self.controller.link_account(params, symbols)
-            self.status_var.set(f"Account: Connected ({params.broker_type.upper()})  |  Equity: ${equity:,.2f}")
+            self.status_var.set(
+                f"Account: Connected ({params.broker_type.upper()})  |  Equity: ${equity:,.2f}"
+            )
             self._log(f"Connected to {params.broker_type.upper()} account. Equity: ${equity:,.2f}")
             self._refresh_dashboard()
         except Exception as exc:  # noqa: BLE001
@@ -551,7 +636,9 @@ class TradingBotApp:
         self._bot_stop_event.clear()
         poll_sec = max(5.0, float(self.poll_var.get() or 60.0))
         symbols = list(self.controller.specs.keys())
-        self.status_var.set(f"Account: Connected ({self.controller.broker_type.upper()})  |  Bot: INITIALIZING...")
+        self.status_var.set(
+            f"Account: Connected ({self.controller.broker_type.upper()})  |  Bot: INITIALIZING..."
+        )
         self._log("Booting Hybrid AI Bot: Step 1/2 initializing Qwen3:8B Market Researcher...")
 
         def loop() -> None:
@@ -563,9 +650,16 @@ class TradingBotApp:
                 else:
                     self._log("Ollama not available; using API/lexicon fallback.")
 
-                self._log(f"Booting Hybrid AI Bot: Step 2/2 loading/training ML models for {symbols}...")
+                self._log(
+                    f"Booting Hybrid AI Bot: Step 2/2 loading/training ML models for {symbols}..."
+                )
                 agent = self._build_live_agent()
-                self._ui_queue.put(("status", f"Account: Connected ({self.controller.broker_type.upper()})  |  Bot: RUNNING"))
+                self._ui_queue.put(
+                    (
+                        "status",
+                        f"Account: Connected ({self.controller.broker_type.upper()})  |  Bot: RUNNING",
+                    )
+                )
                 self._log(f"Hybrid AI Bot READY & ACTIVE for {symbols} (poll={poll_sec}s)")
             except Exception as exc:  # noqa: BLE001
                 self._log(f"Startup error: {exc}")
@@ -576,7 +670,9 @@ class TradingBotApp:
                     orders = agent.run_once(symbols)
                     if orders:
                         for o in orders:
-                            self._log(f"ORDER {o.symbol} {o.side.value} qty={o.quantity} SL={o.stop_loss_price} TP={o.take_profit_price}")
+                            self._log(
+                                f"ORDER {o.symbol} {o.side.value} qty={o.quantity} SL={o.stop_loss_price} TP={o.take_profit_price}"
+                            )
                     else:
                         self._log(f"Scanned {symbols} — no new setups.")
                     self._ui_queue.put(("refresh", None))
@@ -590,7 +686,9 @@ class TradingBotApp:
     def _on_stop_bot(self) -> None:
         self._bot_stop_event.set()
         if self.controller.broker is not None:
-            self.status_var.set(f"Account: Connected ({self.controller.broker_type.upper()})  |  Bot: Stopped")
+            self.status_var.set(
+                f"Account: Connected ({self.controller.broker_type.upper()})  |  Bot: Stopped"
+            )
         self._log("Bot stopped.")
 
     def _refresh_dashboard(self) -> None:
@@ -652,7 +750,9 @@ class TradingBotApp:
         days = int(self.bt_days_var.get() or 59)
         tf = self.bt_tf_var.get()
         trials = int(self.bt_trials_var.get() or 15)
-        self.bt_output.insert("end", f"Running Optuna optimization ({trials} trials) for {sym}...\n")
+        self.bt_output.insert(
+            "end", f"Running Optuna optimization ({trials} trials) for {sym}...\n"
+        )
 
         def worker() -> None:
             try:

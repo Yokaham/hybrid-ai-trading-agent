@@ -115,9 +115,7 @@ class EventQueue:
             raise InvalidEventPriorityError(f"Invalid priority value: {priority}") from e
 
         if p_val < 1 or p_val > 8:
-            raise InvalidEventPriorityError(
-                f"Priority must be between 1 and 8 (got {p_val})"
-            )
+            raise InvalidEventPriorityError(f"Priority must be between 1 and 8 (got {p_val})")
 
         # Validate UTC timestamp
         event_time = validate_utc_timestamp(event.timestamp)
