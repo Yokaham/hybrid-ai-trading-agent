@@ -250,6 +250,7 @@ class ForwardExperimentRunner:
                 "fixed_slippage": self.config.fixed_slippage,
                 "allow_short": self.config.allow_short,
             },
+            "model_registry": self.model_registry,
             "slots": {
                 sid: {
                     "peak_equity": slot.peak_equity,
@@ -261,6 +262,11 @@ class ForwardExperimentRunner:
                     "last_bar_end": {s: ts.isoformat() for s, ts in slot.last_bar_end.items()},
                     "total_fills": slot.total_fills,
                     "delayed_observations": slot.delayed_observations,
+                    "strategy_order_counter": getattr(
+                        getattr(slot.strategy, "base_strategy", slot.strategy),
+                        "_order_counter",
+                        0,
+                    ),
                     "broker_state": slot.broker.snapshot_paper_state(),
                 }
                 for sid, slot in self.slots.items()
@@ -274,6 +280,18 @@ class ForwardExperimentRunner:
         raw = json.loads(self.state_path.read_text(encoding="utf-8"))
         if raw.get("schema_version") != EXPERIMENT_STATE_SCHEMA_VERSION:
             raise ValueError(f"Unsupported experiment state schema: {raw.get('schema_version')}")
+        saved_cfg = raw.get("config") or {}
+        if (
+            saved_cfg.get("experiment_id")
+            and saved_cfg["experiment_id"] != self.config.experiment_id
+        ):
+            raise ValueError(
+                f"Experiment ID mismatch on resume: {saved_cfg['experiment_id']} != {self.config.experiment_id}"
+            )
+        if saved_cfg.get("timeframe") and saved_cfg["timeframe"] != self.config.timeframe.value:
+            raise ValueError(
+                f"Timeframe mismatch on resume: {saved_cfg['timeframe']} != {self.config.timeframe.value}"
+            )
         saved_slots = raw.get("slots") or {}
         for sid, slot in self.slots.items():
             sdata = saved_slots.get(sid)
@@ -293,6 +311,9 @@ class ForwardExperimentRunner:
             }
             slot.total_fills = int(sdata.get("total_fills", 0))
             slot.delayed_observations = int(sdata.get("delayed_observations", 0))
+            target_strat = getattr(slot.strategy, "base_strategy", slot.strategy)
+            if hasattr(target_strat, "_order_counter") and "strategy_order_counter" in sdata:
+                target_strat._order_counter = int(sdata["strategy_order_counter"])
             if "broker_state" in sdata:
                 slot.broker.restore_paper_state(sdata["broker_state"])
 

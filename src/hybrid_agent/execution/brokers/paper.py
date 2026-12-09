@@ -13,6 +13,7 @@ from hybrid_agent.core.models import (
     Timeframe,
 )
 from hybrid_agent.data.base import HistoricalMarketDataProvider
+from hybrid_agent.execution.backtest.bracket import Bracket, BracketOrderRole, BracketStatus
 from hybrid_agent.execution.backtest.commission import (
     PercentageCommissionModel,
     ZeroCommissionModel,
@@ -122,7 +123,7 @@ class PaperBroker(BaseBroker):
         self._bar_counter = 0
         self._processed_bars: set[tuple[str, datetime]] = set()
         self._latest_prices: dict[str, Decimal] = {}
-        self._open_trade_pnl: dict[str, float] = {}
+        self._open_trade_meta: dict[str, dict[str, Any]] = {}
         self._closed_trades: list[dict[str, Any]] = []
 
     def get_equity(self) -> float:
@@ -223,7 +224,6 @@ class PaperBroker(BaseBroker):
                 if snap.is_terminal:
                     continue
                 prev_pos = self.portfolio.positions.get_position(sym)
-                prev_sym_realized = prev_pos.realized_pnl if prev_pos is not None else 0.0
                 prev_cum_curr = self.portfolio.positions.get_cumulative_realized_pnl(
                     spec.profit_currency
                 )
@@ -238,7 +238,7 @@ class PaperBroker(BaseBroker):
                 self.risk_tracker.consume_fill(cand.fill_record, spec)
                 fills_applied += 1
 
-                # Trade-level attribution per symbol (handles partial exits & reversals)
+                # Trade-level attribution per symbol (entry, add, partial exit, close, reversal, fees)
                 new_cum_curr = self.portfolio.positions.get_cumulative_realized_pnl(
                     spec.profit_currency
                 )
@@ -251,28 +251,125 @@ class PaperBroker(BaseBroker):
                             to_currency=self.account_currency,
                             as_of=bar.end_time,
                         )
-                        delta_acct = float(conv.converted_amount)
+                        gross_delta = float(conv.converted_amount)
                     else:
-                        delta_acct = float(realized_delta_dec)
-                    new_pos = self.portfolio.positions.get_position(sym)
-                    is_closed_or_reversed = (
-                        new_pos is None
-                        or new_pos.quantity == 0.0
-                        or (prev_pos is not None and new_pos.side != prev_pos.side)
+                        gross_delta = float(realized_delta_dec)
+                else:
+                    gross_delta = 0.0
+
+                fee_dec = cand.fill_record.fee
+                if fee_dec > Decimal(0) and curr and curr.upper() != self.account_currency:
+                    fee_conv = self.portfolio.currency_converter.convert(
+                        amount=fee_dec,
+                        from_currency=curr,
+                        to_currency=self.account_currency,
+                        as_of=bar.end_time,
                     )
-                    acc_pnl = self._open_trade_pnl.get(sym, 0.0) + delta_acct
-                    if is_closed_or_reversed:
-                        self._closed_trades.append(
-                            {
-                                "symbol": sym,
-                                "pnl": acc_pnl,
-                                "closed_at": bar.end_time.isoformat(),
-                            }
-                        )
-                        self._open_trade_pnl[sym] = 0.0
+                    fee_acct = float(fee_conv.converted_amount)
+                else:
+                    fee_acct = float(fee_dec)
+
+                fill_qty = float(cand.fill_record.fill_quantity)
+                fill_px = float(cand.fill_record.fill_price)
+                new_pos = self.portfolio.positions.get_position(sym)
+
+                if prev_pos is None or prev_pos.quantity == 0.0:
+                    # Opening new position
+                    if new_pos is not None and new_pos.quantity > 0.0:
+                        self._open_trade_meta[sym] = {
+                            "side": new_pos.side.value,
+                            "entry_price": new_pos.average_entry_price,
+                            "entry_time": bar.end_time.isoformat(),
+                            "max_qty": new_pos.quantity,
+                            "gross_pnl": 0.0,
+                            "commission": fee_acct,
+                        }
+                elif new_pos is not None and new_pos.side == prev_pos.side:
+                    meta = self._open_trade_meta.setdefault(
+                        sym,
+                        {
+                            "side": prev_pos.side.value,
+                            "entry_price": prev_pos.average_entry_price,
+                            "entry_time": bar.end_time.isoformat(),
+                            "max_qty": prev_pos.quantity,
+                            "gross_pnl": 0.0,
+                            "commission": 0.0,
+                        },
+                    )
+                    if new_pos.quantity > prev_pos.quantity:
+                        # Adding to existing position
+                        meta["entry_price"] = new_pos.average_entry_price
+                        meta["max_qty"] = float(meta["max_qty"]) + fill_qty
+                        meta["commission"] = float(meta["commission"]) + fee_acct
                     else:
-                        self._open_trade_pnl[sym] = acc_pnl
-                _ = prev_sym_realized
+                        # Partial close
+                        meta["gross_pnl"] = float(meta["gross_pnl"]) + gross_delta
+                        meta["commission"] = float(meta["commission"]) + fee_acct
+                elif new_pos is None or new_pos.quantity == 0.0:
+                    # Full close
+                    meta = self._open_trade_meta.pop(sym, {}) or {
+                        "side": prev_pos.side.value,
+                        "entry_price": prev_pos.average_entry_price,
+                        "entry_time": bar.end_time.isoformat(),
+                        "max_qty": prev_pos.quantity,
+                        "gross_pnl": 0.0,
+                        "commission": 0.0,
+                    }
+                    total_gross = float(meta["gross_pnl"]) + gross_delta
+                    total_comm = float(meta["commission"]) + fee_acct
+                    self._closed_trades.append(
+                        {
+                            "symbol": sym,
+                            "side": meta["side"],
+                            "quantity": float(meta["max_qty"]),
+                            "entry_price": float(meta["entry_price"]),
+                            "exit_price": fill_px,
+                            "entry_time": meta["entry_time"],
+                            "exit_time": bar.end_time.isoformat(),
+                            "gross_pnl": total_gross,
+                            "commission": total_comm,
+                            "pnl": total_gross - total_comm,
+                            "closed_at": bar.end_time.isoformat(),
+                        }
+                    )
+                else:
+                    # Reversal: prev_pos closed AND new_pos opened in opposite direction
+                    close_frac = min(1.0, prev_pos.quantity / fill_qty) if fill_qty > 0 else 1.0
+                    close_fee = fee_acct * close_frac
+                    open_fee = fee_acct * (1.0 - close_frac)
+                    meta = self._open_trade_meta.pop(sym, {}) or {
+                        "side": prev_pos.side.value,
+                        "entry_price": prev_pos.average_entry_price,
+                        "entry_time": bar.end_time.isoformat(),
+                        "max_qty": prev_pos.quantity,
+                        "gross_pnl": 0.0,
+                        "commission": 0.0,
+                    }
+                    total_gross = float(meta["gross_pnl"]) + gross_delta
+                    total_comm = float(meta["commission"]) + close_fee
+                    self._closed_trades.append(
+                        {
+                            "symbol": sym,
+                            "side": meta["side"],
+                            "quantity": float(meta["max_qty"]),
+                            "entry_price": float(meta["entry_price"]),
+                            "exit_price": fill_px,
+                            "entry_time": meta["entry_time"],
+                            "exit_time": bar.end_time.isoformat(),
+                            "gross_pnl": total_gross,
+                            "commission": total_comm,
+                            "pnl": total_gross - total_comm,
+                            "closed_at": bar.end_time.isoformat(),
+                        }
+                    )
+                    self._open_trade_meta[sym] = {
+                        "side": new_pos.side.value,
+                        "entry_price": new_pos.average_entry_price,
+                        "entry_time": bar.end_time.isoformat(),
+                        "max_qty": new_pos.quantity,
+                        "gross_pnl": 0.0,
+                        "commission": open_fee,
+                    }
 
         self.portfolio.update_market_price(sym, bar.close, bar.end_time)
         return fills_applied
@@ -286,8 +383,41 @@ class PaperBroker(BaseBroker):
             "bar_counter": self._bar_counter,
             "processed_bars": [[s, ts.isoformat()] for s, ts in sorted(self._processed_bars)],
             "latest_prices": {s: str(px) for s, px in self._latest_prices.items()},
-            "open_trade_pnl": dict(self._open_trade_pnl),
+            "open_trade_meta": dict(self._open_trade_meta),
             "closed_trades": list(self._closed_trades),
+            "fill_engine_counts": dict(self.fill_engine._event_fill_counts),
+            "om_seq_counter": om_snap.seq_counter,
+            "om_fill_to_order_id": dict(om_snap.fill_to_order_id),
+            "om_last_fill_time": (
+                om_snap.last_fill_time.isoformat() if om_snap.last_fill_time else None
+            ),
+            "om_last_processing_time": (
+                om_snap.last_processing_time.isoformat() if om_snap.last_processing_time else None
+            ),
+            "om_order_to_bracket_id": dict(om_snap.order_to_bracket_id),
+            "om_order_roles": {k: v.value for k, v in om_snap.order_roles.items()},
+            "om_brackets": [
+                {
+                    "bracket_id": b.bracket_id,
+                    "parent_order_id": b.parent_order_id,
+                    "symbol": b.symbol,
+                    "entry_side": b.entry_side.value,
+                    "allocated_quantity": str(b.allocated_quantity),
+                    "closed_quantity": str(b.closed_quantity),
+                    "stop_loss_price": b.stop_loss_price,
+                    "take_profit_price": b.take_profit_price,
+                    "active_stop_loss_order_id": b.active_stop_loss_order_id,
+                    "active_take_profit_order_id": b.active_take_profit_order_id,
+                    "stop_loss_order_ids": list(b.stop_loss_order_ids),
+                    "take_profit_order_ids": list(b.take_profit_order_ids),
+                    "status": b.status.value,
+                    "has_exposure_breach": b.has_exposure_breach,
+                    "breach_details": b.breach_details,
+                    "created_at": b.created_at.isoformat(),
+                    "updated_at": b.updated_at.isoformat(),
+                }
+                for b in om_snap.brackets.values()
+            ],
             "cashbook_balances": {c: str(v) for c, v in p_snap.cashbook_balances.items()},
             "cumulative_realized_pnl": {
                 c: str(v) for c, v in p_snap.cumulative_realized_pnl.items()
@@ -385,10 +515,14 @@ class PaperBroker(BaseBroker):
         self._latest_prices = {
             str(s): Decimal(str(px)) for s, px in (state.get("latest_prices") or {}).items()
         }
-        self._open_trade_pnl = {
-            str(s): float(v) for s, v in (state.get("open_trade_pnl") or {}).items()
+        self._open_trade_meta = {
+            str(s): dict(v) for s, v in (state.get("open_trade_meta") or {}).items()
         }
         self._closed_trades = list(state.get("closed_trades") or [])
+        self.fill_engine.reset()
+        self.fill_engine._event_fill_counts = {
+            str(k): int(v) for k, v in (state.get("fill_engine_counts") or {}).items()
+        }
 
         # Restore Portfolio
         self.portfolio.cashbook._balances = {
@@ -472,6 +606,46 @@ class PaperBroker(BaseBroker):
                         slippage=Decimal(f["slippage"]),
                     )
                 )
+
+        if "om_seq_counter" in state:
+            self.order_manager._seq_counter = int(state["om_seq_counter"])
+        if state.get("om_last_fill_time"):
+            self.order_manager._last_fill_time = datetime.fromisoformat(
+                str(state["om_last_fill_time"])
+            )
+        if state.get("om_last_processing_time"):
+            self.order_manager._last_processing_time = datetime.fromisoformat(
+                str(state["om_last_processing_time"])
+            )
+        for fid, oid in (state.get("om_fill_to_order_id") or {}).items():
+            self.order_manager._fill_to_order_id[str(fid)] = str(oid)
+        for oid, bid in (state.get("om_order_to_bracket_id") or {}).items():
+            self.order_manager._order_to_bracket_id[str(oid)] = str(bid)
+        for oid, role in (state.get("om_order_roles") or {}).items():
+            self.order_manager._order_roles[str(oid)] = BracketOrderRole(str(role))
+        for b in state.get("om_brackets") or []:
+            br = Bracket(
+                bracket_id=b["bracket_id"],
+                parent_order_id=b["parent_order_id"],
+                symbol=b["symbol"],
+                entry_side=OrderSide(b["entry_side"]),
+                stop_loss_price=float(b["stop_loss_price"]),
+                take_profit_price=float(b["take_profit_price"]),
+                created_at=datetime.fromisoformat(b["created_at"]),
+            )
+            br.allocated_quantity = Decimal(b["allocated_quantity"])
+            br.closed_quantity = Decimal(b["closed_quantity"])
+            br.active_stop_loss_order_id = b.get("active_stop_loss_order_id")
+            br.active_take_profit_order_id = b.get("active_take_profit_order_id")
+            br.stop_loss_order_ids = list(b.get("stop_loss_order_ids") or [])
+            br.take_profit_order_ids = list(b.get("take_profit_order_ids") or [])
+            br.status = BracketStatus(b["status"])
+            br.has_exposure_breach = bool(b.get("has_exposure_breach", False))
+            br.breach_details = b.get("breach_details")
+            br.updated_at = datetime.fromisoformat(b["updated_at"])
+            self.order_manager._brackets[br.bracket_id] = br
+            if br.bracket_id not in self.order_manager._bracket_sequence:
+                self.order_manager._bracket_sequence.append(br.bracket_id)
 
         self.risk_tracker.reset()
         for r in state.get("risk_reservations") or []:
