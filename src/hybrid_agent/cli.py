@@ -112,6 +112,17 @@ def build_parser() -> argparse.ArgumentParser:
     wb.add_argument("--host", default="127.0.0.1")
     wb.add_argument("--port", type=int, default=8000)
     wb.add_argument("--no-browser", action="store_true")
+
+    exp = sub.add_parser(
+        "experiment",
+        help="Run isolated 3-strategy forward paper-trading experiment (A vs B vs C)",
+    )
+    exp.add_argument("--id", default="forward_ab_c", help="Experiment ID")
+    exp.add_argument("--symbols", nargs="+", default=["AAPL", "NVDA", "BTC-USD"])
+    exp.add_argument("--timeframe", default="1h")
+    exp.add_argument("--cash", type=float, default=10_000.0)
+    exp.add_argument("--iterations", type=int, default=1)
+    exp.add_argument("--poll-seconds", type=float, default=60.0)
     return parser
 
 
@@ -121,6 +132,39 @@ def main(argv: list[str] | None = None) -> int:
         from hybrid_agent.app.web import serve_web
 
         return serve_web(host=args.host, port=args.port, open_browser=not args.no_browser)
+
+    if args.command == "experiment":
+        import time
+
+        from hybrid_agent.execution.experiment import ExperimentConfig, ForwardExperimentRunner
+
+        tf = Timeframe.from_string(args.timeframe)
+        syms = tuple(s.upper() for s in args.symbols)
+        specs = {s: default_spec(s) for s in syms}
+        runner = ForwardExperimentRunner(
+            ExperimentConfig(
+                experiment_id=args.id,
+                symbols=syms,
+                timeframe=tf,
+                initial_cash=args.cash,
+            ),
+            specs=specs,
+            news_provider=YahooNewsProvider(),
+            sentiment_scorer=FinancialLexiconSentimentScorer(),
+            ml_model=_load_default_ml_model(syms[0], timeframe=tf),
+        )
+        for i in range(args.iterations):
+            snaps = runner.run_once()
+            for s in snaps.values():
+                print(
+                    f"[{s.strategy_id}] Eq=${s.current_equity:,.2f} ({s.net_return_pct:+.2f}%) "
+                    f"Trades={s.closed_trades} Costs=${s.transaction_costs:,.2f} "
+                    f"Decisions={s.decision_counts}"
+                )
+            if i + 1 < args.iterations:
+                time.sleep(args.poll_seconds)
+        print(f"Report saved -> {runner.exp_dir / 'report.md'}")
+        return 0
 
     if args.command == "train":
         import numpy as np
