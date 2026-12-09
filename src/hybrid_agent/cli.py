@@ -146,8 +146,6 @@ def main(argv: list[str] | None = None) -> int:
         return serve_web(host=args.host, port=args.port, open_browser=not args.no_browser)
 
     if args.command == "experiment":
-        import time
-
         from hybrid_agent.execution.experiment import ExperimentConfig, ForwardExperimentRunner
 
         tf = Timeframe.from_string(args.timeframe)
@@ -164,23 +162,25 @@ def main(argv: list[str] | None = None) -> int:
                 symbols=syms,
                 timeframe=tf,
                 initial_cash=args.cash,
+                halt_on_stale_data=True,
             ),
             specs=specs,
             news_provider=YahooNewsProvider(),
             sentiment_scorer=FinancialLexiconSentimentScorer(),
             ml_models=ml_models,
         )
-        for i in range(args.iterations):
-            snaps = runner.run_once()
+        try:
+            max_iters = None if args.iterations <= 0 else args.iterations
+            snaps = runner.run_loop(iterations=max_iters, poll_seconds=args.poll_seconds)
             for s in snaps.values():
                 print(
                     f"[{s.strategy_id}] Eq=${s.current_equity:,.2f} ({s.net_return_pct:+.2f}%) "
                     f"Trades={s.closed_trades} Costs=${s.transaction_costs:,.2f} "
                     f"Decisions={s.decision_counts}"
                 )
-            if i + 1 < args.iterations:
-                time.sleep(args.poll_seconds)
-        print(f"Report saved -> {runner.exp_dir / 'report.md'}")
+            print(f"Report saved -> {runner.exp_dir / 'report.md'}")
+        finally:
+            runner.close()
         return 0
 
     if args.command == "train":

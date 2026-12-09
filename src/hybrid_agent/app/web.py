@@ -8,9 +8,17 @@ import threading
 import webbrowser
 from datetime import UTC, datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any
+from urllib.parse import parse_qs, unquote, urlparse
 
 from hybrid_agent.app.desktop import AccountLinkParams, BotController
+from hybrid_agent.app.observability import (
+    get_experiment_overview,
+    get_experiment_strategies,
+    get_strategy_decisions,
+    list_experiments,
+)
 from hybrid_agent.config.settings import AppSettings
 from hybrid_agent.core.models import Position, Timeframe
 from hybrid_agent.execution.live_runner import LiveTradingAgent
@@ -61,7 +69,10 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
   <header>
     <h1>Hybrid AI Trading Agent (Cross-Platform)</h1>
     <div class="badge" id="statusBadge">Account: Disconnected | Bot: Idle</div>
+    <div class="badge" style="border:1px solid #f59e0b; color:#fbbf24;">PAPER TRADING ONLY (Live Disabled)</div>
+    <div class="badge" id="healthBadge">Health: Checking...</div>
   </header>
+  <div id="errBanner" style="display:none; background:#7f1d1d; color:#fecaca; padding:10px 14px; border-radius:8px; margin-bottom:12px; font-size:0.9rem;"></div>
 
   <div class="kpis">
     <div class="kpi"><span>Account Equity</span><strong id="kpiEq">$0.00</strong></div>
@@ -118,9 +129,33 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     </table>
   </div>
 
-  <div class="card">
+  <div class="card" style="margin-bottom:14px">
     <h2>Live Execution &amp; Qwen3:8B Research Log</h2>
     <pre id="logBox"></pre>
+  </div>
+
+  <div class="card" style="margin-bottom:14px">
+    <div style="display:flex; justify-content:space-between; align-items:center; flex-wrap:wrap; gap:8px; margin-bottom:10px;">
+      <h2 style="margin:0">Forward Paper-Trading Experiment (Strategy A vs B vs C)</h2>
+      <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+        <select id="expSelect" style="width:auto; min-width:190px;" onchange="refreshExperiment()"></select>
+        <button class="sec" onclick="refreshExperimentsList()">Refresh</button>
+      </div>
+    </div>
+    <div id="expOverview" class="badge" style="display:block; margin-bottom:12px;">No experiment selected.</div>
+    <div id="symStatusRow" class="row" style="margin-top:0; margin-bottom:12px;"></div>
+    <div id="expGrid" class="grid"></div>
+    <div style="margin-top:10px;">
+      <div style="display:flex; gap:8px; align-items:center; margin-bottom:6px;">
+        <span style="color:var(--muted); font-size:0.85rem;">Recent Decisions:</span>
+        <select id="decStrat" style="width:auto;" onchange="refreshDecisions()">
+          <option value="strategy_a_technical">Strategy A (Technical)</option>
+          <option value="strategy_b_intel">Strategy B (Tech + Intel)</option>
+          <option value="strategy_c_hybrid">Strategy C (Hybrid AI)</option>
+        </select>
+      </div>
+      <pre id="decOut">No decisions loaded.</pre>
+    </div>
   </div>
 </div>
 
@@ -169,21 +204,105 @@ async function fetchNews() {
   document.getElementById('btOut').textContent = res.report || res.error;
 }
 async function refreshState() {
-  const st = await api('/api/state');
-  document.getElementById('statusBadge').textContent = st.status;
-  document.getElementById('kpiEq').textContent = '$' + Number(st.equity || 0).toFixed(2);
-  document.getElementById('kpiPos').textContent = String((st.positions || []).length);
-  document.getElementById('kpiPnl').textContent = '$' + Number(st.unrealized_pnl || 0).toFixed(2);
-  document.getElementById('logBox').textContent = (st.logs || []).join('\\n');
-  const tb = document.getElementById('posBody');
-  if (!st.positions || !st.positions.length) {
-    tb.innerHTML = '<tr><td colspan="6">No open positions</td></tr>';
-  } else {
-    tb.innerHTML = st.positions.map(p => `<tr><td>${p.symbol}</td><td>${p.side}</td><td>${p.quantity}</td><td>${p.entry}</td><td>${p.current}</td><td>$${p.pnl.toFixed(2)}</td></tr>`).join('');
+  try {
+    const [st, hl] = await Promise.all([api('/api/state'), api('/health')]);
+    document.getElementById('errBanner').style.display = 'none';
+    document.getElementById('statusBadge').textContent = st.status;
+    document.getElementById('healthBadge').textContent = `Process: ${hl.status.toUpperCase()} | Data: ${hl.market_data_health}`;
+    document.getElementById('kpiEq').textContent = '$' + Number(st.equity || 0).toFixed(2);
+    document.getElementById('kpiPos').textContent = String((st.positions || []).length);
+    document.getElementById('kpiPnl').textContent = '$' + Number(st.unrealized_pnl || 0).toFixed(2);
+    document.getElementById('logBox').textContent = (st.logs || []).join('\\n');
+    const tb = document.getElementById('posBody');
+    if (!st.positions || !st.positions.length) {
+      tb.innerHTML = '<tr><td colspan="6">No open positions</td></tr>';
+    } else {
+      tb.innerHTML = st.positions.map(p => `<tr><td>${p.symbol}</td><td>${p.side}</td><td>${p.quantity}</td><td>${p.entry}</td><td>${p.current}</td><td>$${p.pnl.toFixed(2)}</td></tr>`).join('');
+    }
+  } catch (e) {
+    const eb = document.getElementById('errBanner');
+    eb.style.display = 'block';
+    eb.textContent = 'Backend unavailable: ' + e;
+    document.getElementById('healthBadge').textContent = 'Process: UNREACHABLE';
   }
 }
-setInterval(refreshState, 3000);
+async function refreshExperimentsList() {
+  try {
+    const data = await api('/api/v1/experiments');
+    const sel = document.getElementById('expSelect');
+    const prev = sel.value;
+    const exps = data.experiments || [];
+    if (!exps.length) {
+      sel.innerHTML = '<option value="">(no experiments found)</option>';
+      document.getElementById('expOverview').textContent = 'No persisted forward experiments in data/experiments yet.';
+      document.getElementById('expGrid').innerHTML = '';
+      return;
+    }
+    sel.innerHTML = exps.map(e => `<option value="${e.experiment_id}">${e.experiment_id} (${e.runtime_status})</option>`).join('');
+    if (prev && exps.some(e => e.experiment_id === prev)) sel.value = prev;
+    await refreshExperiment();
+  } catch (e) {
+    document.getElementById('expOverview').textContent = 'Failed to load experiments: ' + e;
+  }
+}
+async function refreshExperiment() {
+  const expId = document.getElementById('expSelect').value;
+  if (!expId) return;
+  try {
+    const [ov, stData] = await Promise.all([
+      api(`/api/v1/experiments/${encodeURIComponent(expId)}`),
+      api(`/api/v1/experiments/${encodeURIComponent(expId)}/strategies`)
+    ]);
+    if (ov.error) {
+      document.getElementById('expOverview').textContent = ov.error;
+      return;
+    }
+    const cfg = ov.config || {};
+    document.getElementById('expOverview').textContent =
+      `ID: ${ov.experiment_id} | Status: ${ov.runtime_status} | Mode: ${ov.data_mode} | Provider: ${ov.data_provider} | TF: ${cfg.timeframe || '-'} | Symbols: ${(cfg.symbols || []).join(', ')} | Last Obs: ${ov.last_observation_at || 'never'} | Saved: ${ov.saved_at || '-'}`;
+    const symRow = document.getElementById('symStatusRow');
+    const symMap = ov.symbol_status || {};
+    symRow.innerHTML = Object.entries(symMap).map(([sym, info]) => {
+      const st = info.status || 'UNKNOWN';
+      const color = st === 'HEALTHY' || st === 'NO_NEW_BAR' ? '#22c55e' : (st === 'DELAYED' ? '#f59e0b' : '#ef4444');
+      return `<span class="badge" style="border:1px solid ${color}">${sym}: ${st} (lag=${info.lag_seconds ?? '-'}s, ${info.source_type || 'N/A'})</span>`;
+    }).join('');
+    const strats = stData.strategies || {};
+    document.getElementById('expGrid').innerHTML = Object.values(strats).map(s => {
+      const latest = s.latest_decision ? `${s.latest_decision.decision} (${s.latest_decision.symbol || ''})` : 'None';
+      return `<div class="card" style="background:#0f172a; border:1px solid #334155;">
+        <h2 style="font-size:0.98rem;">${s.strategy_name}</h2>
+        <div style="font-size:0.8rem; color:var(--muted); margin-bottom:8px;">${s.description}</div>
+        <div style="font-size:0.85rem; line-height:1.55;">
+          <div>Equity: <strong>$${Number(s.current_equity).toFixed(2)}</strong> (${Number(s.net_return_pct).toFixed(2)}%)</div>
+          <div>Cash: $${Number(s.cash_balance).toFixed(2)} | Avail: $${Number(s.available_cash).toFixed(2)} | Reserved: $${Number(s.reserved_cash).toFixed(2)}</div>
+          <div>Realized: $${Number(s.realized_pnl).toFixed(2)} | Unrealized: $${Number(s.unrealized_pnl).toFixed(2)} | MaxDD: ${Number(s.max_drawdown_pct).toFixed(2)}%</div>
+          <div>Fills: ${s.total_fills} | Closed Trades: ${s.closed_trades_count} | Pending Orders: ${(s.pending_orders || []).length} | Open Pos: ${(s.open_positions || []).length}</div>
+          <div>Latest: ${latest} | Stale Skips: ${s.stale_skips} | Risk Rejects: ${(s.risk_status || {}).risk_rejected_count || 0}</div>
+        </div>
+      </div>`;
+    }).join('');
+    await refreshDecisions();
+  } catch (e) {
+    document.getElementById('expOverview').textContent = 'Error loading experiment: ' + e;
+  }
+}
+async function refreshDecisions() {
+  const expId = document.getElementById('expSelect').value;
+  const sid = document.getElementById('decStrat').value;
+  if (!expId || !sid) return;
+  try {
+    const res = await api(`/api/v1/experiments/${encodeURIComponent(expId)}/strategies/${encodeURIComponent(sid)}/decisions?limit=10`);
+    if (res.error) { document.getElementById('decOut').textContent = res.error; return; }
+    const rows = (res.decisions || []).map(d => `[${d.ts || ''}] ${d.symbol || ''} -> ${d.decision || ''} (eq=$${Number(d.equity || 0).toFixed(2)}${d.reason ? ', ' + d.reason : ''})`);
+    document.getElementById('decOut').textContent = rows.length ? rows.join('\\n') : 'No decisions recorded yet.';
+  } catch (e) {
+    document.getElementById('decOut').textContent = 'Error loading decisions: ' + e;
+  }
+}
+setInterval(() => { if (!document.hidden) { refreshState(); refreshExperiment(); } }, 5000);
 refreshState();
+refreshExperimentsList();
 </script>
 </body>
 </html>
@@ -193,10 +312,15 @@ refreshState();
 class WebBotRuntime:
     """Thread-safe runtime state backing the cross-platform HTTP API and Web UI."""
 
-    def __init__(self, api_token: str | None = None) -> None:
+    def __init__(
+        self,
+        api_token: str | None = None,
+        experiments_dir: Path | str = Path("data/experiments"),
+    ) -> None:
         self.controller = BotController()
         self.ollama_mgr = OllamaLifecycleManager()
         self.api_token = api_token or os.getenv("HYBRID_WEB_TOKEN") or secrets.token_urlsafe(24)
+        self.experiments_dir = Path(experiments_dir)
         self.logs: list[str] = []
         self.bot_status = "Account: Disconnected | Bot: Idle"
         self._stop_event = threading.Event()
@@ -339,8 +463,69 @@ def make_handler(runtime: WebBotRuntime) -> type[BaseHTTPRequestHandler]:
             self.wfile.write(body)
 
         def do_GET(self) -> None:
-            if self.path == "/api/state":
+            parsed = urlparse(self.path)
+            path = parsed.path
+            if path == "/health":
+                exps = list_experiments(runtime.experiments_dir)
+                md_health = "EXPERIMENTS_PRESENT" if exps else "NO_EXPERIMENTS"
+                self._send_json(
+                    200,
+                    {
+                        "status": "ok",
+                        "timestamp": datetime.now(UTC).isoformat(),
+                        "paper_only": True,
+                        "enable_live_trading": False,
+                        "market_data_health": md_health,
+                        "experiment_count": len(exps),
+                    },
+                )
+                return
+            if path == "/api/state":
                 self._send_json(200, runtime.state_dict())
+                return
+            if path == "/api/v1/experiments":
+                self._send_json(
+                    200,
+                    {"experiments": list_experiments(runtime.experiments_dir)},
+                )
+                return
+            if path.startswith("/api/v1/experiments/"):
+                parts = [unquote(p) for p in path[len("/api/v1/experiments/") :].split("/") if p]
+                if len(parts) == 1:
+                    ov = get_experiment_overview(runtime.experiments_dir, parts[0])
+                    if ov is None:
+                        self._send_json(404, {"error": f"Experiment '{parts[0]}' not found"})
+                        return
+                    self._send_json(200, ov)
+                    return
+                if len(parts) == 2 and parts[1] == "strategies":
+                    st = get_experiment_strategies(runtime.experiments_dir, parts[0])
+                    if st is None:
+                        self._send_json(404, {"error": f"Experiment '{parts[0]}' not found"})
+                        return
+                    self._send_json(200, st)
+                    return
+                if len(parts) == 4 and parts[1] == "strategies" and parts[3] == "decisions":
+                    qs = parse_qs(parsed.query)
+                    limit = int((qs.get("limit") or ["50"])[0])
+                    offset = int((qs.get("offset") or ["0"])[0])
+                    status_code, res = get_strategy_decisions(
+                        runtime.experiments_dir,
+                        parts[0],
+                        parts[2],
+                        limit=limit,
+                        offset=offset,
+                    )
+                    if status_code == "missing_experiment":
+                        self._send_json(404, {"error": f"Experiment '{parts[0]}' not found"})
+                        return
+                    if status_code == "invalid_strategy":
+                        self._send_json(404, {"error": f"Invalid strategy '{parts[2]}'"})
+                        return
+                    assert res is not None
+                    self._send_json(200, res)
+                    return
+                self._send_json(404, {"error": "Not found"})
                 return
             html = _DASHBOARD_HTML.replace("__HYBRID_TOKEN__", runtime.api_token).encode("utf-8")
             self.send_response(200)

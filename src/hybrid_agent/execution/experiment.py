@@ -5,18 +5,27 @@ import json
 import logging
 import math
 import os
+import signal
+import socket
+import sys
+import threading
+import time
 import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime
 from decimal import Decimal
 from pathlib import Path
-from typing import Any
+from typing import Any, Self
 
 from hybrid_agent.config.settings import AppSettings
 from hybrid_agent.core.constants import OrderStatus
 from hybrid_agent.core.models import Bar, InstrumentSpecification, Timeframe
-from hybrid_agent.data.base import HistoricalMarketDataProvider
+from hybrid_agent.data.base import (
+    HistoricalMarketDataProvider,
+    ProviderConnectionError,
+    ProviderRateLimitError,
+)
 from hybrid_agent.data.news import BaseNewsProvider
 from hybrid_agent.data.providers.yahoo import YahooFinanceHistoricalProvider
 from hybrid_agent.execution.backtest.portfolio import AccountingClassification, LedgerEntryType
@@ -45,6 +54,111 @@ def _get_software_version() -> str:
         return "0.1.0"
 
 
+class ExperimentLockError(RuntimeError):
+    """Raised when an experiment directory is already owned by another running process."""
+
+
+def _is_pid_running(pid: int) -> bool:
+    """Return True if a process with the given PID is currently alive."""
+    if pid <= 0:
+        return False
+    if sys.platform == "win32":
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        process_query_limited = 0x1000
+        still_active = 259
+        handle = kernel32.OpenProcess(process_query_limited, False, int(pid))
+        if not handle:
+            return False
+        try:
+            exit_code = ctypes.c_ulong()
+            if kernel32.GetExitCodeProcess(handle, ctypes.byref(exit_code)):
+                return int(exit_code.value) == still_active
+            return False
+        finally:
+            kernel32.CloseHandle(handle)
+    try:
+        os.kill(pid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
+class ExperimentLock:
+    """Single-instance OS/PID lockfile for an experiment directory."""
+
+    def __init__(self, exp_dir: Path, experiment_id: str) -> None:
+        self.exp_dir = exp_dir
+        self.experiment_id = experiment_id
+        self.lock_path = exp_dir / ".experiment.lock"
+        self.acquired = False
+
+    def acquire(self) -> None:
+        self.exp_dir.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(
+            {
+                "experiment_id": self.experiment_id,
+                "pid": os.getpid(),
+                "hostname": socket.gethostname(),
+                "acquired_at": datetime.now(UTC).isoformat(),
+            },
+            indent=2,
+        )
+        for _attempt in range(2):
+            try:
+                fd = os.open(str(self.lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+                try:
+                    os.write(fd, payload.encode("utf-8"))
+                finally:
+                    os.close(fd)
+                self.acquired = True
+                return
+            except FileExistsError:
+                owner_pid = -1
+                acquired_at = "unknown"
+                try:
+                    existing = json.loads(self.lock_path.read_text(encoding="utf-8"))
+                    owner_pid = int(existing.get("pid", -1))
+                    acquired_at = str(existing.get("acquired_at", "unknown"))
+                except Exception:  # noqa: BLE001
+                    owner_pid = -1
+                if owner_pid != os.getpid() and _is_pid_running(owner_pid):
+                    raise ExperimentLockError(
+                        f"Experiment '{self.experiment_id}' is already locked by running PID "
+                        f"{owner_pid} (acquired {acquired_at})"
+                    )
+                if owner_pid == os.getpid() and self.acquired:
+                    return
+                logger.warning(
+                    "Removing stale lockfile for experiment '%s' (dead PID %s)",
+                    self.experiment_id,
+                    owner_pid,
+                )
+                self.lock_path.unlink(missing_ok=True)
+        raise ExperimentLockError(
+            f"Unable to acquire single-instance lock for experiment '{self.experiment_id}'"
+        )
+
+    def release(self) -> None:
+        if not self.acquired:
+            return
+        try:
+            if self.lock_path.exists():
+                try:
+                    existing = json.loads(self.lock_path.read_text(encoding="utf-8"))
+                    if int(existing.get("pid", -1)) == os.getpid():
+                        self.lock_path.unlink(missing_ok=True)
+                except Exception:  # noqa: BLE001
+                    self.lock_path.unlink(missing_ok=True)
+        finally:
+            self.acquired = False
+
+
 @dataclass(frozen=True)
 class ExperimentConfig:
     """Configuration for a 3-strategy parallel forward paper-trading experiment."""
@@ -61,6 +175,11 @@ class ExperimentConfig:
     allow_short: bool = True
     bar_lookback: int = 120
     output_dir: Path = Path("data/experiments")
+    provider_max_retries: int = 3
+    provider_backoff_seconds: float = 1.0
+    stale_data_multiplier: float = 2.5
+    max_staleness_seconds: float | None = None
+    halt_on_stale_data: bool = False
 
 
 @dataclass(frozen=True)
@@ -87,6 +206,7 @@ class StrategyMetricsSnapshot:
     sharpe_ratio: float
     decision_counts: dict[str, int]
     delayed_observations: int = 0
+    stale_skips: int = 0
 
 
 @dataclass
@@ -107,6 +227,7 @@ class _StrategySlot:
     last_bar_end: dict[str, datetime]
     total_fills: int
     delayed_observations: int
+    stale_skips: int = 0
 
 
 class ForwardExperimentRunner:
@@ -134,6 +255,14 @@ class ForwardExperimentRunner:
         self.exp_dir = Path(config.output_dir) / config.experiment_id
         self.exp_dir.mkdir(parents=True, exist_ok=True)
         self.state_path = self.exp_dir / "state.json"
+        self._lock = ExperimentLock(self.exp_dir, config.experiment_id)
+        self._lock.acquire()
+        self._shutdown_event = threading.Event()
+        self._shutdown_reason: str | None = None
+        self._shutdown_at: str | None = None
+        self.runtime_status: str = "INITIALIZED"
+        self.last_observation_at: str | None = None
+        self.symbol_status: dict[str, dict[str, Any]] = {}
 
         # Strict per-symbol ML model registry (never share one symbol's model across others)
         self.ml_models: dict[str, LightGBMSignalModel] = {
@@ -219,14 +348,99 @@ class ForwardExperimentRunner:
                     "RISK_REJECTED": 0,
                     "RESERVATION_REJECTED": 0,
                     "ML_MODEL_UNAVAILABLE": 0,
+                    "STALE_DATA_SKIPPED": 0,
                 },
                 last_bar_end={},
                 total_fills=0,
                 delayed_observations=0,
+                stale_skips=0,
             )
 
-        if resume and self.state_path.exists():
-            self._restore_state()
+        try:
+            if resume and self.state_path.exists():
+                self._restore_state()
+                self.runtime_status = "RESUMED"
+        except Exception:
+            self._lock.release()
+            raise
+
+    def __enter__(self) -> Self:
+        return self
+
+    def __exit__(self, *args: object) -> None:
+        self.close()
+
+    def request_shutdown(self, reason: str = "manual") -> None:
+        """Signal the runner to stop after the current step and persist state."""
+        self._shutdown_reason = reason
+        self._shutdown_at = datetime.now(UTC).isoformat()
+        self.runtime_status = "STOPPING"
+        self._shutdown_event.set()
+        logger.info("Shutdown requested for '%s' (%s)", self.config.experiment_id, reason)
+
+    def close(self) -> None:
+        """Persist final state and release single-instance lock."""
+        try:
+            if self.runtime_status in ("INITIALIZED", "RESUMED", "RUNNING", "STOPPING"):
+                self.runtime_status = "STOPPED"
+            if self._shutdown_at is None:
+                self._shutdown_at = datetime.now(UTC).isoformat()
+                self._shutdown_reason = self._shutdown_reason or "closed"
+            self._save_state()
+        finally:
+            self._lock.release()
+
+    def run_loop(
+        self,
+        *,
+        iterations: int | None = None,
+        poll_seconds: float = 60.0,
+    ) -> dict[str, StrategyMetricsSnapshot]:
+        """Run bounded or continuous forward paper-trading iterations with graceful shutdown."""
+        prev_int: Any = None
+        prev_term: Any = None
+        installed_signals = False
+        if threading.current_thread() is threading.main_thread():
+
+            def _handle_sig(signum: int, _frame: Any) -> None:
+                self.request_shutdown(f"signal:{signum}")
+
+            prev_int = signal.getsignal(signal.SIGINT)
+            signal.signal(signal.SIGINT, _handle_sig)
+            if hasattr(signal, "SIGTERM"):
+                prev_term = signal.getsignal(signal.SIGTERM)
+                signal.signal(signal.SIGTERM, _handle_sig)
+            installed_signals = True
+
+        last_snaps: dict[str, StrategyMetricsSnapshot] = {}
+        step = 0
+        try:
+            while not self._shutdown_event.is_set():
+                if iterations is not None and step >= iterations:
+                    break
+                last_snaps = self.run_once()
+                step += 1
+                if iterations is not None and step >= iterations:
+                    break
+                self._shutdown_event.wait(max(0.05, poll_seconds))
+        finally:
+            if installed_signals:
+                signal.signal(signal.SIGINT, prev_int)
+                if hasattr(signal, "SIGTERM") and prev_term is not None:
+                    signal.signal(signal.SIGTERM, prev_term)
+            if self._shutdown_event.is_set():
+                self.runtime_status = "STOPPED"
+                if not last_snaps:
+                    last_snaps = self._build_snapshots({})
+                self._save_state()
+                self._write_reports(last_snaps)
+                logger.info(
+                    "Experiment '%s' shut down cleanly at %s (%s)",
+                    self.config.experiment_id,
+                    self._shutdown_at,
+                    self._shutdown_reason,
+                )
+        return last_snaps
 
     def _log_decision(self, strategy_id: str, payload: dict[str, Any]) -> None:
         path = self.exp_dir / strategy_id / "decisions.jsonl"
@@ -238,6 +452,11 @@ class ForwardExperimentRunner:
             "schema_version": EXPERIMENT_STATE_SCHEMA_VERSION,
             "software_version": _get_software_version(),
             "saved_at": datetime.now(UTC).isoformat(),
+            "runtime_status": self.runtime_status,
+            "shutdown_reason": self._shutdown_reason,
+            "shutdown_at": self._shutdown_at,
+            "last_observation_at": self.last_observation_at,
+            "symbol_status": self.symbol_status,
             "config": {
                 "experiment_id": self.config.experiment_id,
                 "symbols": list(self.config.symbols),
@@ -262,6 +481,7 @@ class ForwardExperimentRunner:
                     "last_bar_end": {s: ts.isoformat() for s, ts in slot.last_bar_end.items()},
                     "total_fills": slot.total_fills,
                     "delayed_observations": slot.delayed_observations,
+                    "stale_skips": slot.stale_skips,
                     "strategy_order_counter": getattr(
                         getattr(slot.strategy, "base_strategy", slot.strategy),
                         "_order_counter",
@@ -311,16 +531,55 @@ class ForwardExperimentRunner:
             }
             slot.total_fills = int(sdata.get("total_fills", 0))
             slot.delayed_observations = int(sdata.get("delayed_observations", 0))
+            slot.stale_skips = int(sdata.get("stale_skips", 0))
             target_strat = getattr(slot.strategy, "base_strategy", slot.strategy)
             if hasattr(target_strat, "_order_counter") and "strategy_order_counter" in sdata:
                 target_strat._order_counter = int(sdata["strategy_order_counter"])
             if "broker_state" in sdata:
                 slot.broker.restore_paper_state(sdata["broker_state"])
 
+    def _fetch_bars_with_retry(
+        self, sym: str, tf: Timeframe, start: datetime, end: datetime
+    ) -> list[Bar]:
+        """Fetch historical bars with bounded exponential backoff on transient failures."""
+        max_attempts = max(1, int(self.config.provider_max_retries))
+        base_backoff = max(0.0, float(self.config.provider_backoff_seconds))
+        for attempt in range(max_attempts):
+            try:
+                return self.data_provider.get_historical_bars(sym, tf, start, end)
+            except (
+                ProviderConnectionError,
+                ProviderRateLimitError,
+                TimeoutError,
+                ConnectionError,
+                OSError,
+            ) as exc:
+                logger.warning(
+                    "Transient provider error for %s (attempt %d/%d): %s",
+                    sym,
+                    attempt + 1,
+                    max_attempts,
+                    exc,
+                )
+                if attempt + 1 >= max_attempts:
+                    raise
+                if base_backoff > 0.0:
+                    time.sleep(base_backoff * (2**attempt))
+            except Exception as exc:
+                logger.error("Permanent provider error for %s: %s", sym, exc)
+                raise
+        return []
+
     def run_once(self) -> dict[str, StrategyMetricsSnapshot]:
         """Fetch one shared market+news snapshot and step all 3 strategies independently."""
         now_utc = datetime.now(UTC)
         tf = self.config.timeframe
+        self.runtime_status = "RUNNING"
+        stale_threshold = (
+            float(self.config.max_staleness_seconds)
+            if self.config.max_staleness_seconds is not None
+            else tf.timedelta.total_seconds() * float(self.config.stale_data_multiplier)
+        )
 
         # 1. Fetch identical market data & intelligence once per symbol
         shared_bars: dict[str, list[Bar]] = {}
@@ -330,10 +589,39 @@ class ForwardExperimentRunner:
             if sym not in self.specs:
                 continue
             start = now_utc - tf.timedelta * max(self.config.bar_lookback + 10, 65)
-            bars = self.data_provider.get_historical_bars(sym, tf, start, now_utc)
+            try:
+                bars = self._fetch_bars_with_retry(sym, tf, start, now_utc)
+            except Exception as exc:  # noqa: BLE001
+                self.symbol_status[sym] = {
+                    "status": "PROVIDER_ERROR",
+                    "error": str(exc),
+                    "checked_at": now_utc.isoformat(),
+                }
+                continue
             closed = [b for b in bars if b.end_time <= now_utc] or bars[:-1]
             if len(closed) < 55:
+                self.symbol_status[sym] = {
+                    "status": "INSUFFICIENT_HISTORY",
+                    "bar_count": len(closed),
+                    "checked_at": now_utc.isoformat(),
+                }
                 continue
+            latest = closed[-1]
+            lag_seconds = max(0.0, (now_utc - latest.end_time).total_seconds())
+            is_delayed = lag_seconds > tf.timedelta.total_seconds() * 1.5
+            is_stale = lag_seconds > stale_threshold
+            self.last_observation_at = now_utc.isoformat()
+            prov = latest.provenance
+            self.symbol_status[sym] = {
+                "status": "STALE_DATA" if is_stale else ("DELAYED" if is_delayed else "HEALTHY"),
+                "latest_bar_end": latest.end_time.isoformat(),
+                "checked_at": now_utc.isoformat(),
+                "lag_seconds": round(lag_seconds, 2),
+                "stale_threshold_seconds": round(stale_threshold, 2),
+                "is_synthetic": bool(prov.is_synthetic) if prov else False,
+                "source_type": prov.source_type.value if prov else "UNKNOWN",
+                "source_name": prov.source_name if prov else "unknown",
+            }
             shared_bars[sym] = closed
 
             s_score, s_conf, s_cnt = 0.0, 0.0, 0
@@ -352,6 +640,38 @@ class ForwardExperimentRunner:
                 latest_bar = closed_bars[-1]
                 prev_end = slot.last_bar_end.get(sym)
                 if prev_end is not None and latest_bar.end_time <= prev_end:
+                    if (
+                        sym in self.symbol_status
+                        and self.symbol_status[sym].get("status") == "HEALTHY"
+                    ):
+                        self.symbol_status[sym]["status"] = "NO_NEW_BAR"
+                    continue
+
+                lag_seconds = max(0.0, (now_utc - latest_bar.end_time).total_seconds())
+                is_delayed = lag_seconds > tf.timedelta.total_seconds() * 1.5
+                is_stale = lag_seconds > stale_threshold
+                if self.config.halt_on_stale_data and is_stale:
+                    slot.stale_skips += 1
+                    slot.decision_counts["STALE_DATA_SKIPPED"] = (
+                        slot.decision_counts.get("STALE_DATA_SKIPPED", 0) + 1
+                    )
+                    self._log_decision(
+                        slot.strategy_id,
+                        {
+                            "ts": latest_bar.end_time.isoformat(),
+                            "received_at": now_utc.isoformat(),
+                            "symbol": sym,
+                            "decision": "STALE_DATA_SKIPPED",
+                            "reason": (
+                                f"Observation lag {lag_seconds:.1f}s exceeds threshold "
+                                f"{stale_threshold:.1f}s"
+                            ),
+                            "is_delayed": True,
+                            "is_stale": True,
+                            "observation_lag_seconds": lag_seconds,
+                            "equity": slot.broker.get_equity(),
+                        },
+                    )
                     continue
 
                 # Match resting orders against ALL unseen closed bars in chronological order
@@ -363,9 +683,6 @@ class ForwardExperimentRunner:
                 for b in unseen:
                     fills = slot.broker.process_bar(b)
                     slot.total_fills += fills
-
-                lag_seconds = max(0.0, (now_utc - latest_bar.end_time).total_seconds())
-                is_delayed = lag_seconds > tf.timedelta.total_seconds() * 1.5
                 if is_delayed:
                     slot.delayed_observations += 1
 
@@ -592,6 +909,7 @@ class ForwardExperimentRunner:
                 sharpe_ratio=sharpe,
                 decision_counts=dict(slot.decision_counts),
                 delayed_observations=slot.delayed_observations,
+                stale_skips=slot.stale_skips,
             )
         return out
 
@@ -602,7 +920,11 @@ class ForwardExperimentRunner:
             "experiment_id": self.config.experiment_id,
             "software_version": _get_software_version(),
             "generated_at": datetime.now(UTC).isoformat(),
+            "runtime_status": self.runtime_status,
             "data_provider": type(self.data_provider).__name__,
+            "data_mode": "HISTORICAL_POLLING_PAPER",
+            "last_observation_at": self.last_observation_at,
+            "symbol_status": self.symbol_status,
             "timeframe": self.config.timeframe.value,
             "symbols": list(self.config.symbols),
             "execution_assumptions": {

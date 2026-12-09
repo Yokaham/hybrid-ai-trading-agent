@@ -169,7 +169,7 @@ def test_forward_experiment_runner_crash_recovery_complete(tmp_path: Path) -> No
 
     now_utc = datetime.now(UTC).replace(minute=0, second=0, microsecond=0)
     bars = [
-        _bar("AAPL", idx, 100.0 + idx * 0.5, now_utc - timedelta(hours=70)) for idx in range(65)
+        _bar("AAPL", idx, 100.0 + idx * 0.5, now_utc - timedelta(hours=65)) for idx in range(65)
     ]
 
     class _StubData:
@@ -210,7 +210,7 @@ def test_forward_experiment_runner_crash_recovery_complete(tmp_path: Path) -> No
     saved_last_bar = dict(r1.slots["strategy_a_technical"].last_bar_end)
     assert saved_last_bar["AAPL"] == bars[-1].end_time
     r1.slots["strategy_a_technical"].strategy._order_counter = 42
-    r1._save_state()
+    r1.close()
 
     # Resume with same data: already-evaluated bar must NOT be reprocessed
     r2 = ForwardExperimentRunner(
@@ -223,10 +223,9 @@ def test_forward_experiment_runner_crash_recovery_complete(tmp_path: Path) -> No
     assert r2.slots["strategy_a_technical"].strategy._order_counter == 42
     snaps2 = r2.run_once()
     assert snaps2["strategy_a_technical"].total_fills == snaps1["strategy_a_technical"].total_fills
-    assert (
-        snaps2["strategy_a_technical"].decision_counts
-        == snaps1["strategy_a_technical"].decision_counts
-    )
+    assert snaps2["strategy_a_technical"].decision_counts == snaps1["strategy_a_technical"].decision_counts
+    r2.close()
+    r2.close()
 
     # Mismatched timeframe on existing state file must fail-closed
     bad_cfg = ExperimentConfig(
