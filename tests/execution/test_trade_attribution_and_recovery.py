@@ -223,7 +223,10 @@ def test_forward_experiment_runner_crash_recovery_complete(tmp_path: Path) -> No
     assert r2.slots["strategy_a_technical"].strategy._order_counter == 42
     snaps2 = r2.run_once()
     assert snaps2["strategy_a_technical"].total_fills == snaps1["strategy_a_technical"].total_fills
-    assert snaps2["strategy_a_technical"].decision_counts == snaps1["strategy_a_technical"].decision_counts
+    assert (
+        snaps2["strategy_a_technical"].decision_counts
+        == snaps1["strategy_a_technical"].decision_counts
+    )
     r2.close()
     r2.close()
 
