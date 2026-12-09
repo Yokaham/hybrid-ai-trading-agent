@@ -1,8 +1,11 @@
 """Three-strategy isolated forward paper-trading experiment runner."""
 
+import importlib.metadata
 import json
 import logging
 import math
+import os
+import uuid
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass
 from datetime import UTC, date, datetime
@@ -32,6 +35,14 @@ from hybrid_agent.strategy.scalping import compute_htf_trend
 from hybrid_agent.strategy.trend_momentum import TrendMomentumStrategy
 
 logger = logging.getLogger(__name__)
+EXPERIMENT_STATE_SCHEMA_VERSION = 1
+
+
+def _get_software_version() -> str:
+    try:
+        return importlib.metadata.version("hybrid-ai-trading-agent")
+    except importlib.metadata.PackageNotFoundError:
+        return "0.1.0"
 
 
 @dataclass(frozen=True)
@@ -75,6 +86,7 @@ class StrategyMetricsSnapshot:
     transaction_costs: float
     sharpe_ratio: float
     decision_counts: dict[str, int]
+    delayed_observations: int = 0
 
 
 @dataclass
@@ -82,6 +94,7 @@ class _StrategySlot:
     strategy_id: str
     strategy_name: str
     use_intelligence: bool
+    use_ml: bool
     strategy: BaseStrategy
     broker: PaperBroker
     risk_engine: RiskEngine
@@ -92,9 +105,8 @@ class _StrategySlot:
     equity_history: list[float]
     decision_counts: dict[str, int]
     last_bar_end: dict[str, datetime]
-    last_realized_total: Decimal
-    trade_pnls: list[float]
     total_fills: int
+    delayed_observations: int
 
 
 class ForwardExperimentRunner:
@@ -108,37 +120,70 @@ class ForwardExperimentRunner:
         data_provider: HistoricalMarketDataProvider | None = None,
         news_provider: BaseNewsProvider | None = None,
         sentiment_scorer: BaseSentimentScorer | None = None,
+        ml_models: Mapping[str, LightGBMSignalModel] | None = None,
         ml_model: LightGBMSignalModel | None = None,
         settings: AppSettings | None = None,
+        resume: bool = True,
     ) -> None:
         self.config = config
         self.specs = {k.upper(): v for k, v in specs.items()}
         self.data_provider = data_provider or YahooFinanceHistoricalProvider()
         self.news_provider = news_provider
         self.sentiment_scorer = sentiment_scorer or FinancialLexiconSentimentScorer()
-        self.ml_model = ml_model
         self.settings = settings or AppSettings(account_currency=config.account_currency)
         self.exp_dir = Path(config.output_dir) / config.experiment_id
         self.exp_dir.mkdir(parents=True, exist_ok=True)
+        self.state_path = self.exp_dir / "state.json"
+
+        # Strict per-symbol ML model registry (never share one symbol's model across others)
+        self.ml_models: dict[str, LightGBMSignalModel] = {
+            k.upper(): v for k, v in (ml_models or {}).items()
+        }
+        if ml_model is not None and len(config.symbols) == 1 and not self.ml_models:
+            self.ml_models[config.symbols[0].upper()] = ml_model
+
+        self.model_registry: dict[str, dict[str, Any]] = {}
+        for raw_sym in config.symbols:
+            sym = raw_sym.upper()
+            m = self.ml_models.get(sym)
+            if m is None or not m.is_fitted:
+                self.model_registry[sym] = {"status": "UNAVAILABLE"}
+            else:
+                meta = m.metadata
+                self.model_registry[sym] = {
+                    "status": "LOADED",
+                    "version": meta.model_version if meta else "unversioned",
+                    "timeframe": meta.timeframe if meta else config.timeframe.value,
+                    "dataset_hash": meta.dataset_hash if meta else "",
+                    "val_accuracy": meta.val_accuracy if meta else None,
+                }
 
         self.slots: dict[str, _StrategySlot] = {}
-        strat_defs: list[tuple[str, str, bool, BaseStrategy]] = [
-            ("strategy_a_technical", "Strategy A (Technical)", False, TrendMomentumStrategy()),
+        strat_defs: list[tuple[str, str, bool, bool, BaseStrategy]] = [
+            (
+                "strategy_a_technical",
+                "Strategy A (Technical)",
+                False,
+                False,
+                TrendMomentumStrategy(),
+            ),
             (
                 "strategy_b_intel",
                 "Strategy B (Technical + Market Intel)",
                 True,
+                False,
                 HybridAIStrategy(base_strategy=TrendMomentumStrategy(), ml_model=None),
             ),
             (
                 "strategy_c_hybrid",
                 "Strategy C (Hybrid AI)",
                 True,
-                HybridAIStrategy(base_strategy=TrendMomentumStrategy(), ml_model=ml_model),
+                True,
+                HybridAIStrategy(base_strategy=TrendMomentumStrategy(), ml_model=None),
             ),
         ]
         today = datetime.now(UTC).date()
-        for sid, sname, use_intel, strat in strat_defs:
+        for sid, sname, use_intel, use_ml, strat in strat_defs:
             (self.exp_dir / sid).mkdir(parents=True, exist_ok=True)
             broker = PaperBroker(
                 initial_cash=config.initial_cash,
@@ -158,6 +203,7 @@ class ForwardExperimentRunner:
                 strategy_id=sid,
                 strategy_name=sname,
                 use_intelligence=use_intel,
+                use_ml=use_ml,
                 strategy=strat,
                 broker=broker,
                 risk_engine=risk,
@@ -172,17 +218,83 @@ class ForwardExperimentRunner:
                     "HOLD": 0,
                     "RISK_REJECTED": 0,
                     "RESERVATION_REJECTED": 0,
+                    "ML_MODEL_UNAVAILABLE": 0,
                 },
                 last_bar_end={},
-                last_realized_total=Decimal(0),
-                trade_pnls=[],
                 total_fills=0,
+                delayed_observations=0,
             )
+
+        if resume and self.state_path.exists():
+            self._restore_state()
 
     def _log_decision(self, strategy_id: str, payload: dict[str, Any]) -> None:
         path = self.exp_dir / strategy_id / "decisions.jsonl"
         with path.open("a", encoding="utf-8") as f:
             f.write(json.dumps(payload) + "\n")
+
+    def _save_state(self) -> None:
+        payload: dict[str, Any] = {
+            "schema_version": EXPERIMENT_STATE_SCHEMA_VERSION,
+            "software_version": _get_software_version(),
+            "saved_at": datetime.now(UTC).isoformat(),
+            "config": {
+                "experiment_id": self.config.experiment_id,
+                "symbols": list(self.config.symbols),
+                "timeframe": self.config.timeframe.value,
+                "initial_cash": self.config.initial_cash,
+                "account_currency": self.config.account_currency,
+                "accounting_classification": self.config.accounting_classification.value,
+                "commission_rate": self.config.commission_rate,
+                "spread_bps": self.config.spread_bps,
+                "fixed_slippage": self.config.fixed_slippage,
+                "allow_short": self.config.allow_short,
+            },
+            "slots": {
+                sid: {
+                    "peak_equity": slot.peak_equity,
+                    "day_open_equity": slot.day_open_equity,
+                    "current_day": slot.current_day.isoformat(),
+                    "max_drawdown_pct": slot.max_drawdown_pct,
+                    "equity_history": list(slot.equity_history),
+                    "decision_counts": dict(slot.decision_counts),
+                    "last_bar_end": {s: ts.isoformat() for s, ts in slot.last_bar_end.items()},
+                    "total_fills": slot.total_fills,
+                    "delayed_observations": slot.delayed_observations,
+                    "broker_state": slot.broker.snapshot_paper_state(),
+                }
+                for sid, slot in self.slots.items()
+            },
+        }
+        tmp_path = self.exp_dir / f"state_{uuid.uuid4().hex}.tmp"
+        tmp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        os.replace(tmp_path, self.state_path)
+
+    def _restore_state(self) -> None:
+        raw = json.loads(self.state_path.read_text(encoding="utf-8"))
+        if raw.get("schema_version") != EXPERIMENT_STATE_SCHEMA_VERSION:
+            raise ValueError(f"Unsupported experiment state schema: {raw.get('schema_version')}")
+        saved_slots = raw.get("slots") or {}
+        for sid, slot in self.slots.items():
+            sdata = saved_slots.get(sid)
+            if not sdata:
+                continue
+            slot.peak_equity = float(sdata["peak_equity"])
+            slot.day_open_equity = float(sdata["day_open_equity"])
+            slot.current_day = date.fromisoformat(sdata["current_day"])
+            slot.max_drawdown_pct = float(sdata["max_drawdown_pct"])
+            slot.equity_history = [float(x) for x in sdata.get("equity_history") or []]
+            slot.decision_counts.update(
+                {str(k): int(v) for k, v in (sdata.get("decision_counts") or {}).items()}
+            )
+            slot.last_bar_end = {
+                str(sym): datetime.fromisoformat(str(ts))
+                for sym, ts in (sdata.get("last_bar_end") or {}).items()
+            }
+            slot.total_fills = int(sdata.get("total_fills", 0))
+            slot.delayed_observations = int(sdata.get("delayed_observations", 0))
+            if "broker_state" in sdata:
+                slot.broker.restore_paper_state(sdata["broker_state"])
 
     def run_once(self) -> dict[str, StrategyMetricsSnapshot]:
         """Fetch one shared market+news snapshot and step all 3 strategies independently."""
@@ -221,7 +333,7 @@ class ForwardExperimentRunner:
                 if prev_end is not None and latest_bar.end_time <= prev_end:
                     continue
 
-                # Match resting orders on newly closed bars BEFORE strategy evaluation (zero lookahead)
+                # Match resting orders against ALL unseen closed bars in chronological order
                 unseen = (
                     [b for b in closed_bars if b.end_time > prev_end]
                     if prev_end is not None
@@ -231,12 +343,10 @@ class ForwardExperimentRunner:
                     fills = slot.broker.process_bar(b)
                     slot.total_fills += fills
 
-                curr_realized = slot.broker.portfolio.positions.get_cumulative_realized_pnl(
-                    self.specs[sym].profit_currency
-                )
-                if curr_realized != slot.last_realized_total:
-                    slot.trade_pnls.append(float(curr_realized - slot.last_realized_total))
-                    slot.last_realized_total = curr_realized
+                lag_seconds = max(0.0, (now_utc - latest_bar.end_time).total_seconds())
+                is_delayed = lag_seconds > tf.timedelta.total_seconds() * 1.5
+                if is_delayed:
+                    slot.delayed_observations += 1
 
                 eq = slot.broker.get_equity()
                 slot.equity_history.append(eq)
@@ -247,6 +357,30 @@ class ForwardExperimentRunner:
                 dd_frac = max(0.0, (slot.peak_equity - eq) / slot.peak_equity)
                 slot.max_drawdown_pct = max(slot.max_drawdown_pct, dd_frac * 100.0)
                 daily_loss = max(0.0, (slot.day_open_equity - eq) / slot.day_open_equity)
+
+                slot.last_bar_end[sym] = latest_bar.end_time
+
+                # Strategy C: explicit per-symbol ML check (never substitute another symbol's model)
+                if slot.use_ml:
+                    sym_model = self.ml_models.get(sym)
+                    if sym_model is None or not sym_model.is_fitted:
+                        slot.decision_counts["ML_MODEL_UNAVAILABLE"] += 1
+                        self._log_decision(
+                            slot.strategy_id,
+                            {
+                                "ts": latest_bar.end_time.isoformat(),
+                                "received_at": now_utc.isoformat(),
+                                "symbol": sym,
+                                "decision": "ML_MODEL_UNAVAILABLE",
+                                "ml_status": "UNAVAILABLE",
+                                "is_delayed": is_delayed,
+                                "observation_lag_seconds": lag_seconds,
+                                "equity": eq,
+                            },
+                        )
+                        continue
+                    assert isinstance(slot.strategy, HybridAIStrategy)
+                    slot.strategy.ml_model = sym_model
 
                 fe = ChartFeatureExtractor()
                 feats: dict[str, float] = {}
@@ -272,7 +406,6 @@ class ForwardExperimentRunner:
                 spec = self.specs[sym]
                 sig = slot.strategy.evaluate(ctx, spec)
                 proposed = slot.strategy.on_bar(ctx, spec)
-                slot.last_bar_end[sym] = latest_bar.end_time
 
                 if proposed is None:
                     slot.decision_counts["HOLD"] += 1
@@ -280,10 +413,13 @@ class ForwardExperimentRunner:
                         slot.strategy_id,
                         {
                             "ts": latest_bar.end_time.isoformat(),
+                            "received_at": now_utc.isoformat(),
                             "symbol": sym,
                             "decision": "HOLD",
                             "close": float(latest_bar.close),
                             "sentiment": s_score,
+                            "is_delayed": is_delayed,
+                            "observation_lag_seconds": lag_seconds,
                             "equity": eq,
                         },
                     )
@@ -303,9 +439,12 @@ class ForwardExperimentRunner:
                         slot.strategy_id,
                         {
                             "ts": latest_bar.end_time.isoformat(),
+                            "received_at": now_utc.isoformat(),
                             "symbol": sym,
                             "decision": "RISK_REJECTED",
                             "reason": check.reason,
+                            "is_delayed": is_delayed,
+                            "observation_lag_seconds": lag_seconds,
                             "equity": eq,
                         },
                     )
@@ -320,9 +459,12 @@ class ForwardExperimentRunner:
                         slot.strategy_id,
                         {
                             "ts": latest_bar.end_time.isoformat(),
+                            "received_at": now_utc.isoformat(),
                             "symbol": sym,
                             "decision": "RESERVATION_REJECTED",
                             "reason": str(exc),
+                            "is_delayed": is_delayed,
+                            "observation_lag_seconds": lag_seconds,
                             "equity": eq,
                         },
                     )
@@ -338,6 +480,7 @@ class ForwardExperimentRunner:
                     slot.strategy_id,
                     {
                         "ts": latest_bar.end_time.isoformat(),
+                        "received_at": now_utc.isoformat(),
                         "symbol": sym,
                         "decision": dir_key,
                         "order_id": proposed.id,
@@ -345,11 +488,14 @@ class ForwardExperimentRunner:
                         "sl": proposed.stop_loss_price,
                         "tp": proposed.take_profit_price,
                         "sentiment": s_score,
+                        "is_delayed": is_delayed,
+                        "observation_lag_seconds": lag_seconds,
                         "equity": eq,
                     },
                 )
 
         snapshots = self._build_snapshots(shared_bars)
+        self._save_state()
         self._write_reports(snapshots)
         return snapshots
 
@@ -366,7 +512,9 @@ class ForwardExperimentRunner:
             cash = slot.broker.get_cash_balance()
             positions = slot.broker.get_positions()
             unrealized = sum(p.unrealized_pnl for p in positions)
-            realized = float(slot.last_realized_total)
+            closed_trade_records = slot.broker.get_closed_trades()
+            trade_pnls = [float(t["pnl"]) for t in closed_trade_records]
+            realized = sum(trade_pnls)
             gross_exp = sum(p.quantity * p.current_price * p.contract_size for p in positions)
             tx_costs = float(
                 sum(
@@ -379,9 +527,9 @@ class ForwardExperimentRunner:
                 )
             )
 
-            wins = [p for p in slot.trade_pnls if p > 0]
-            losses = [p for p in slot.trade_pnls if p < 0]
-            closed_cnt = len(slot.trade_pnls)
+            wins = [p for p in trade_pnls if p > 0]
+            losses = [p for p in trade_pnls if p < 0]
+            closed_cnt = len(trade_pnls)
             win_rate = len(wins) / closed_cnt if closed_cnt > 0 else 0.0
             gross_p = sum(wins)
             gross_l = abs(sum(losses))
@@ -422,6 +570,7 @@ class ForwardExperimentRunner:
                 transaction_costs=tx_costs,
                 sharpe_ratio=sharpe,
                 decision_counts=dict(slot.decision_counts),
+                delayed_observations=slot.delayed_observations,
             )
         return out
 
@@ -430,25 +579,54 @@ class ForwardExperimentRunner:
         md_path = self.exp_dir / "report.md"
         payload = {
             "experiment_id": self.config.experiment_id,
+            "software_version": _get_software_version(),
             "generated_at": datetime.now(UTC).isoformat(),
+            "data_provider": type(self.data_provider).__name__,
             "timeframe": self.config.timeframe.value,
             "symbols": list(self.config.symbols),
+            "execution_assumptions": {
+                "initial_cash": self.config.initial_cash,
+                "account_currency": self.config.account_currency,
+                "accounting_classification": self.config.accounting_classification.value,
+                "commission_rate": self.config.commission_rate,
+                "spread_bps": self.config.spread_bps,
+                "fixed_slippage": self.config.fixed_slippage,
+                "allow_short": self.config.allow_short,
+            },
+            "instrument_specs": {
+                sym: {
+                    "tick_size": spec.tick_size,
+                    "contract_size": spec.contract_size,
+                    "min_volume": spec.min_volume,
+                    "volume_step": spec.volume_step,
+                    "price_precision": spec.price_precision,
+                    "profit_currency": spec.profit_currency,
+                }
+                for sym, spec in self.specs.items()
+            },
+            "model_registry": self.model_registry,
             "strategies": {k: asdict(v) for k, v in snapshots.items()},
         }
-        json_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        tmp_json = self.exp_dir / f"report_{uuid.uuid4().hex}.tmp"
+        tmp_json.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        os.replace(tmp_json, json_path)
 
         lines = [
             f"# Forward Paper-Trading Experiment: `{self.config.experiment_id}`",
+            f"- **Software Version:** `{payload['software_version']}` | **Provider:** `{payload['data_provider']}`",
             f"- **Symbols:** {', '.join(self.config.symbols)} | **Timeframe:** `{self.config.timeframe.value}`",
+            f"- **Assumptions:** cash=${self.config.initial_cash:,.2f}, commission={self.config.commission_rate:.4%}, spread={self.config.spread_bps} bps, slippage=${self.config.fixed_slippage}",
             "",
-            "| Strategy | Equity | Net Return | Realized P&L | Unrealized P&L | Trades | Win Rate | PF | Max DD | Costs | Sharpe |",
-            "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+            "| Strategy | Equity | Net Return | Realized P&L | Unrealized P&L | Trades | Win Rate | PF | Max DD | Costs | Sharpe | Delayed |",
+            "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
         ]
         for s in snapshots.values():
             lines.append(
                 f"| {s.strategy_name} | ${s.current_equity:,.2f} | {s.net_return_pct:+.2f}% | "
                 f"${s.realized_pnl:+,.2f} | ${s.unrealized_pnl:+,.2f} | {s.closed_trades} | "
                 f"{s.win_rate:.1%} | {s.profit_factor:.2f} | {s.max_drawdown_pct:.2f}% | "
-                f"${s.transaction_costs:,.2f} | {s.sharpe_ratio:.2f} |"
+                f"${s.transaction_costs:,.2f} | {s.sharpe_ratio:.2f} | {s.delayed_observations} |"
             )
-        md_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        tmp_md = self.exp_dir / f"report_{uuid.uuid4().hex}.tmp"
+        tmp_md.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        os.replace(tmp_md, md_path)

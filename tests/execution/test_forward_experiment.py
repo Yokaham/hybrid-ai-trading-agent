@@ -148,3 +148,101 @@ def test_forward_experiment_isolates_strategies_and_logs_all_decisions(tmp_path:
     assert report_md.exists()
     parsed = json.loads(report_json.read_text(encoding="utf-8"))
     assert "strategy_a_technical" in parsed["strategies"]
+    assert "software_version" in parsed
+    assert "instrument_specs" in parsed
+    assert "model_registry" in parsed
+
+
+def test_forward_experiment_multi_symbol_ml_isolation_and_crash_recovery(tmp_path: Path) -> None:
+    """Verify per-symbol ML isolation, crash recovery without duplicate fills, and delayed bar detection."""
+    bars_aapl = _trending_bars(80)
+    # Make bars look delayed (> 1.5h old) for delayed observation test
+    old_shift = timedelta(hours=4)
+    delayed_aapl = [
+        Bar(
+            symbol=b.symbol,
+            start_time=b.start_time - old_shift,
+            end_time=b.end_time - old_shift,
+            open=b.open,
+            high=b.high,
+            low=b.low,
+            close=b.close,
+            volume=b.volume,
+            volume_type=b.volume_type,
+            timeframe=b.timeframe,
+            provenance=b.provenance,
+        )
+        for b in bars_aapl
+    ]
+    delayed_nvda = [
+        Bar(
+            symbol="NVDA",
+            start_time=b.start_time,
+            end_time=b.end_time,
+            open=b.open,
+            high=b.high,
+            low=b.low,
+            close=b.close,
+            volume=b.volume,
+            volume_type=b.volume_type,
+            timeframe=b.timeframe,
+            provenance=b.provenance,
+        )
+        for b in delayed_aapl
+    ]
+
+    class _MultiProvider:
+        def __init__(self) -> None:
+            self.limit = 70
+
+        def get_historical_bars(
+            self, symbol: str, timeframe: Timeframe, start: datetime, end: datetime
+        ) -> list[Bar]:
+            src = delayed_aapl if symbol == "AAPL" else delayed_nvda
+            return list(src[: self.limit])
+
+    rng = np.random.default_rng(11)
+    X = rng.normal(size=(80, len(DEFAULT_FEATURE_COLUMNS)))
+    y = (X[:, 0] > 0.0).astype(np.int32)
+    ml_aapl = LightGBMSignalModel(use_gpu=False)
+    ml_aapl.fit(X, y)
+
+    prov = _MultiProvider()
+    cfg = ExperimentConfig(
+        experiment_id="multi_recover",
+        symbols=("AAPL", "NVDA"),
+        timeframe=Timeframe.H1,
+        initial_cash=10_000.0,
+        output_dir=tmp_path,
+    )
+    specs = {"AAPL": _spec("AAPL"), "NVDA": _spec("NVDA")}
+    runner1 = ForwardExperimentRunner(
+        cfg,
+        specs=specs,
+        data_provider=prov,
+        ml_models={"AAPL": ml_aapl},  # NVDA deliberately missing
+    )
+    snaps1 = runner1.run_once()
+    assert runner1.model_registry["AAPL"]["status"] == "LOADED"
+    assert runner1.model_registry["NVDA"]["status"] == "UNAVAILABLE"
+    assert snaps1["strategy_c_hybrid"].decision_counts["ML_MODEL_UNAVAILABLE"] == 1
+    assert snaps1["strategy_a_technical"].delayed_observations >= 1
+
+    # Advance across missed bars (limit 70 -> 74)
+    prov.limit = 74
+    snaps2 = runner1.run_once()
+    fills_before_crash = snaps2["strategy_a_technical"].total_fills
+    eq_before_crash = snaps2["strategy_a_technical"].current_equity
+
+    # Simulate crash & restart from persisted state.json
+    runner_restarted = ForwardExperimentRunner(
+        cfg,
+        specs=specs,
+        data_provider=prov,
+        ml_models={"AAPL": ml_aapl},
+        resume=True,
+    )
+    # Re-running at same bar limit must NOT duplicate fills or orders
+    snaps_after = runner_restarted.run_once()
+    assert snaps_after["strategy_a_technical"].total_fills == fills_before_crash
+    assert snaps_after["strategy_a_technical"].current_equity == eq_before_crash

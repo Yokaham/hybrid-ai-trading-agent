@@ -42,7 +42,7 @@ def _load_default_ml_model(
 
 
 def default_spec(symbol: str) -> InstrumentSpecification:
-    """Create a sensible default LINEAR InstrumentSpecification for common symbols."""
+    """Create a realistic LINEAR InstrumentSpecification per asset class."""
     clean = symbol.strip().upper()
     if len(clean) == 6 and clean.isalpha():
         is_jpy = clean.endswith("JPY")
@@ -57,12 +57,24 @@ def default_spec(symbol: str) -> InstrumentSpecification:
             quote_currency="USD",
             base_currency=clean[:3],
         )
+    if any(tok in clean for tok in ("BTC", "ETH", "SOL", "-USD")):
+        return InstrumentSpecification(
+            symbol=clean,
+            tick_size=0.01,
+            contract_size=1.0,
+            min_volume=0.0001,
+            volume_step=0.0001,
+            price_precision=2,
+            profit_currency="USD",
+            quote_currency="USD",
+            base_currency=clean.split("-")[0][:5],
+        )
     return InstrumentSpecification(
         symbol=clean,
         tick_size=0.01,
         contract_size=1.0,
-        min_volume=0.01,
-        volume_step=0.01,
+        min_volume=1.0,
+        volume_step=1.0,
         price_precision=2,
         profit_currency="USD",
         quote_currency="USD",
@@ -141,6 +153,11 @@ def main(argv: list[str] | None = None) -> int:
         tf = Timeframe.from_string(args.timeframe)
         syms = tuple(s.upper() for s in args.symbols)
         specs = {s: default_spec(s) for s in syms}
+        ml_models: dict[str, LightGBMSignalModel] = {}
+        for s in syms:
+            loaded = _load_default_ml_model(s, timeframe=tf)
+            if loaded is not None:
+                ml_models[s] = loaded
         runner = ForwardExperimentRunner(
             ExperimentConfig(
                 experiment_id=args.id,
@@ -151,7 +168,7 @@ def main(argv: list[str] | None = None) -> int:
             specs=specs,
             news_provider=YahooNewsProvider(),
             sentiment_scorer=FinancialLexiconSentimentScorer(),
-            ml_model=_load_default_ml_model(syms[0], timeframe=tf),
+            ml_models=ml_models,
         )
         for i in range(args.iterations):
             snaps = runner.run_once()
@@ -171,7 +188,6 @@ def main(argv: list[str] | None = None) -> int:
 
         from hybrid_agent.data.news import HistoricalGDELTNewsProvider
         from hybrid_agent.features.sentiment import LLMNewsImpactScorer
-        from hybrid_agent.models import LightGBMSignalModel
 
         tf = Timeframe.from_string(args.timeframe)
         end = datetime.now(UTC)

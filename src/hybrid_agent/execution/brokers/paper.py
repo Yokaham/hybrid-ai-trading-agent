@@ -2,8 +2,9 @@
 
 from datetime import UTC, datetime
 from decimal import Decimal
+from typing import Any
 
-from hybrid_agent.core.constants import OrderStatus
+from hybrid_agent.core.constants import OrderSide, OrderStatus, OrderType
 from hybrid_agent.core.models import (
     Bar,
     InstrumentSpecification,
@@ -25,12 +26,19 @@ from hybrid_agent.execution.backtest.liquidity import (
 from hybrid_agent.execution.backtest.order_manager import OrderManager, OrderManagerError
 from hybrid_agent.execution.backtest.portfolio import (
     AccountingClassification,
+    LedgerEntry,
+    LedgerEntryType,
     Portfolio,
     TimestampedCurrencyConverter,
 )
-from hybrid_agent.execution.backtest.risk_tracker import PortfolioRiskTracker
+from hybrid_agent.execution.backtest.portfolio.positions import _PositionRecord
+from hybrid_agent.execution.backtest.risk_tracker import (
+    OrderReservationRecord,
+    PortfolioRiskTracker,
+)
 from hybrid_agent.execution.backtest.slippage import FixedSlippageModel, ZeroSlippageModel
 from hybrid_agent.execution.backtest.spread import SyntheticBarSpreadModel
+from hybrid_agent.execution.backtest.state import FillRecord
 from hybrid_agent.execution.base import BaseBroker
 
 
@@ -114,6 +122,8 @@ class PaperBroker(BaseBroker):
         self._bar_counter = 0
         self._processed_bars: set[tuple[str, datetime]] = set()
         self._latest_prices: dict[str, Decimal] = {}
+        self._open_trade_pnl: dict[str, float] = {}
+        self._closed_trades: list[dict[str, Any]] = []
 
     def get_equity(self) -> float:
         return float(self.portfolio.get_total_equity(as_of=datetime.now(UTC)))
@@ -124,6 +134,10 @@ class PaperBroker(BaseBroker):
 
     def get_positions(self) -> list[Position]:
         return self.portfolio.positions.get_open_positions()
+
+    def get_closed_trades(self) -> list[dict[str, Any]]:
+        """Return individually completed trade records with symbol and realized PnL."""
+        return list(self._closed_trades)
 
     def get_latest_bars(
         self,
@@ -208,6 +222,11 @@ class PaperBroker(BaseBroker):
                 snap = self.order_manager.get_execution_state(cand.order_id)
                 if snap.is_terminal:
                     continue
+                prev_pos = self.portfolio.positions.get_position(sym)
+                prev_sym_realized = prev_pos.realized_pnl if prev_pos is not None else 0.0
+                prev_cum_curr = self.portfolio.positions.get_cumulative_realized_pnl(
+                    spec.profit_currency
+                )
                 self.order_manager.record_fill(cand.fill_record, processing_time=bar.end_time)
                 pevt, curr = cand.to_portfolio_event_and_currency()
                 self.portfolio.apply_fill(
@@ -219,5 +238,258 @@ class PaperBroker(BaseBroker):
                 self.risk_tracker.consume_fill(cand.fill_record, spec)
                 fills_applied += 1
 
+                # Trade-level attribution per symbol (handles partial exits & reversals)
+                new_cum_curr = self.portfolio.positions.get_cumulative_realized_pnl(
+                    spec.profit_currency
+                )
+                realized_delta_dec = new_cum_curr - prev_cum_curr
+                if realized_delta_dec != Decimal(0):
+                    if spec.profit_currency.upper() != self.account_currency:
+                        conv = self.portfolio.currency_converter.convert(
+                            amount=realized_delta_dec,
+                            from_currency=spec.profit_currency,
+                            to_currency=self.account_currency,
+                            as_of=bar.end_time,
+                        )
+                        delta_acct = float(conv.converted_amount)
+                    else:
+                        delta_acct = float(realized_delta_dec)
+                    new_pos = self.portfolio.positions.get_position(sym)
+                    is_closed_or_reversed = (
+                        new_pos is None
+                        or new_pos.quantity == 0.0
+                        or (prev_pos is not None and new_pos.side != prev_pos.side)
+                    )
+                    acc_pnl = self._open_trade_pnl.get(sym, 0.0) + delta_acct
+                    if is_closed_or_reversed:
+                        self._closed_trades.append(
+                            {
+                                "symbol": sym,
+                                "pnl": acc_pnl,
+                                "closed_at": bar.end_time.isoformat(),
+                            }
+                        )
+                        self._open_trade_pnl[sym] = 0.0
+                    else:
+                        self._open_trade_pnl[sym] = acc_pnl
+                _ = prev_sym_realized
+
         self.portfolio.update_market_price(sym, bar.close, bar.end_time)
         return fills_applied
+
+    def snapshot_paper_state(self) -> dict[str, Any]:
+        """Serialize full PaperBroker state for atomic crash recovery."""
+        p_snap = self.portfolio.snapshot_state()
+        om_snap = self.order_manager.snapshot_state()
+        rt_snap = self.risk_tracker.snapshot_state()
+        return {
+            "bar_counter": self._bar_counter,
+            "processed_bars": [[s, ts.isoformat()] for s, ts in sorted(self._processed_bars)],
+            "latest_prices": {s: str(px) for s, px in self._latest_prices.items()},
+            "open_trade_pnl": dict(self._open_trade_pnl),
+            "closed_trades": list(self._closed_trades),
+            "cashbook_balances": {c: str(v) for c, v in p_snap.cashbook_balances.items()},
+            "cumulative_realized_pnl": {
+                c: str(v) for c, v in p_snap.cumulative_realized_pnl.items()
+            },
+            "positions": {
+                sym: {
+                    "symbol": ps.symbol,
+                    "side": ps.side.value,
+                    "quantity": str(ps.quantity),
+                    "average_entry_price": str(ps.average_entry_price),
+                    "current_price": str(ps.current_price),
+                    "accounting_classification": ps.accounting_classification.value,
+                    "contract_size": str(ps.contract_size),
+                    "quote_currency": ps.quote_currency,
+                    "profit_currency": ps.profit_currency,
+                    "last_updated": ps.last_updated.isoformat() if ps.last_updated else None,
+                    "realized_pnl": str(ps.realized_pnl),
+                }
+                for sym, ps in p_snap.positions.items()
+            },
+            "ledger_entries": [
+                {
+                    "sequence_id": e.sequence_id,
+                    "timestamp": e.timestamp.isoformat(),
+                    "entry_type": e.entry_type.value,
+                    "currency": e.currency,
+                    "amount": str(e.amount),
+                    "reference_id": e.reference_id,
+                    "affects_cash": e.affects_cash,
+                    "description": e.description,
+                }
+                for e in self.portfolio.ledger.get_entries()
+            ],
+            "active_orders": [
+                {
+                    "id": osnap.order.id,
+                    "symbol": osnap.order.symbol,
+                    "side": osnap.order.side.value,
+                    "order_type": osnap.order.order_type.value,
+                    "quantity": osnap.order.quantity,
+                    "limit_price": osnap.order.limit_price,
+                    "stop_loss_price": osnap.order.stop_loss_price,
+                    "take_profit_price": osnap.order.take_profit_price,
+                    "status": osnap.order.status.value,
+                    "created_at": osnap.order.created_at.isoformat(),
+                    "updated_at": osnap.order.updated_at.isoformat(),
+                    "submission_time": osnap.submission_time.isoformat(),
+                    "fills": [
+                        {
+                            "fill_id": f.fill_id,
+                            "order_id": f.order_id,
+                            "symbol": f.symbol,
+                            "side": f.side.value,
+                            "fill_price": str(f.fill_price),
+                            "fill_quantity": str(f.fill_quantity),
+                            "timestamp": f.timestamp.isoformat(),
+                            "fee": str(f.fee),
+                            "commission_currency": f.commission_currency,
+                            "slippage": str(f.slippage),
+                        }
+                        for f in osnap.fills
+                    ],
+                }
+                for osnap in om_snap.orders.values()
+                if not osnap.is_terminal
+            ],
+            "risk_reservations": [
+                {
+                    "reservation_id": r.reservation_id,
+                    "order_id": r.order_id,
+                    "symbol": r.symbol,
+                    "side": r.side.value,
+                    "accounting_classification": r.accounting_classification.value,
+                    "is_reduce_only": r.is_reduce_only,
+                    "reserved_quantity": str(r.reserved_quantity),
+                    "contract_size": str(r.contract_size),
+                    "max_price_cap": str(r.max_price_cap) if r.max_price_cap is not None else None,
+                    "reserved_principal": str(r.reserved_principal),
+                    "reserved_fee": str(r.reserved_fee),
+                    "fee_currency": r.fee_currency,
+                    "bracket_id": r.bracket_id,
+                    "monetary_risk": str(r.monetary_risk),
+                }
+                for r in rt_snap.reservations.values()
+            ],
+        }
+
+    def restore_paper_state(self, state: dict[str, Any]) -> None:
+        """Restore PaperBroker cash, positions, ledger, orders, and risk reservations."""
+        self._bar_counter = int(state.get("bar_counter", 0))
+        self._processed_bars = {
+            (str(s), datetime.fromisoformat(str(ts)))
+            for s, ts in (state.get("processed_bars") or [])
+        }
+        self._latest_prices = {
+            str(s): Decimal(str(px)) for s, px in (state.get("latest_prices") or {}).items()
+        }
+        self._open_trade_pnl = {
+            str(s): float(v) for s, v in (state.get("open_trade_pnl") or {}).items()
+        }
+        self._closed_trades = list(state.get("closed_trades") or [])
+
+        # Restore Portfolio
+        self.portfolio.cashbook._balances = {
+            str(c): Decimal(str(v)) for c, v in (state.get("cashbook_balances") or {}).items()
+        }
+        self.portfolio.positions._cumulative_realized_pnl = {
+            str(c): Decimal(str(v)) for c, v in (state.get("cumulative_realized_pnl") or {}).items()
+        }
+        self.portfolio.positions._positions = {
+            sym: _PositionRecord(
+                symbol=p["symbol"],
+                side=OrderSide(p["side"]),
+                quantity=Decimal(p["quantity"]),
+                average_entry_price=Decimal(p["average_entry_price"]),
+                current_price=Decimal(p["current_price"]),
+                accounting_classification=AccountingClassification(p["accounting_classification"]),
+                contract_size=Decimal(p["contract_size"]),
+                quote_currency=p["quote_currency"],
+                profit_currency=p["profit_currency"],
+                last_updated=(
+                    datetime.fromisoformat(p["last_updated"]) if p["last_updated"] else None
+                ),
+                realized_pnl=Decimal(p["realized_pnl"]),
+            )
+            for sym, p in (state.get("positions") or {}).items()
+        }
+        restored_entries = [
+            LedgerEntry(
+                sequence_id=int(e["sequence_id"]),
+                timestamp=datetime.fromisoformat(e["timestamp"]),
+                entry_type=LedgerEntryType(e["entry_type"]),
+                currency=e["currency"],
+                amount=Decimal(e["amount"]),
+                reference_id=e.get("reference_id"),
+                affects_cash=bool(e.get("affects_cash", True)),
+                description=e.get("description"),
+            )
+            for e in (state.get("ledger_entries") or [])
+        ]
+        self.portfolio.ledger._entries = restored_entries
+        self.portfolio.ledger._next_sequence_id = (
+            (restored_entries[-1].sequence_id + 1) if restored_entries else 1
+        )
+
+        # Restore active orders & risk reservations
+        self.order_manager.reset()
+        for o in state.get("active_orders") or []:
+            ord_obj = Order(
+                id=o["id"],
+                symbol=o["symbol"],
+                side=OrderSide(o["side"]),
+                order_type=OrderType(o["order_type"]),
+                quantity=float(o["quantity"]),
+                limit_price=o.get("limit_price"),
+                stop_loss_price=o.get("stop_loss_price"),
+                take_profit_price=o.get("take_profit_price"),
+                status=OrderStatus(o["status"]),
+                created_at=datetime.fromisoformat(o["created_at"]),
+                updated_at=datetime.fromisoformat(o["updated_at"]),
+            )
+            sub_ts = datetime.fromisoformat(o["submission_time"])
+            spec = self.specs.get(ord_obj.symbol.upper())
+            if spec is not None:
+                self.order_manager.register_instrument(spec)
+            self.order_manager.register_order(
+                OrderSubmittedEvent(timestamp=sub_ts, order=ord_obj, submission_time=sub_ts),
+                instrument_spec=spec,
+            )
+            for f in o.get("fills") or []:
+                self.order_manager.record_fill(
+                    FillRecord(
+                        fill_id=f["fill_id"],
+                        order_id=f["order_id"],
+                        symbol=f["symbol"],
+                        side=OrderSide(f["side"]),
+                        fill_price=Decimal(f["fill_price"]),
+                        fill_quantity=Decimal(f["fill_quantity"]),
+                        timestamp=datetime.fromisoformat(f["timestamp"]),
+                        fee=Decimal(f["fee"]),
+                        commission_currency=f.get("commission_currency"),
+                        slippage=Decimal(f["slippage"]),
+                    )
+                )
+
+        self.risk_tracker.reset()
+        for r in state.get("risk_reservations") or []:
+            self.risk_tracker._reservations[r["order_id"]] = OrderReservationRecord(
+                reservation_id=r["reservation_id"],
+                order_id=r["order_id"],
+                symbol=r["symbol"],
+                side=OrderSide(r["side"]),
+                accounting_classification=AccountingClassification(r["accounting_classification"]),
+                is_reduce_only=bool(r["is_reduce_only"]),
+                reserved_quantity=Decimal(r["reserved_quantity"]),
+                contract_size=Decimal(r["contract_size"]),
+                max_price_cap=(
+                    Decimal(r["max_price_cap"]) if r["max_price_cap"] is not None else None
+                ),
+                reserved_principal=Decimal(r["reserved_principal"]),
+                reserved_fee=Decimal(r["reserved_fee"]),
+                fee_currency=r.get("fee_currency"),
+                bracket_id=r.get("bracket_id"),
+                monetary_risk=Decimal(r.get("monetary_risk", "0")),
+            )
