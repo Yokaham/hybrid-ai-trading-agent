@@ -40,6 +40,7 @@ from hybrid_agent.execution.backtest.order_manager import OrderManager
 from hybrid_agent.execution.backtest.portfolio import (
     AccountingClassification,
     BacktestCurrencyAdapter,
+    FXRateObservation,
     Portfolio,
     TimestampedCurrencyConverter,
 )
@@ -50,6 +51,7 @@ from hybrid_agent.execution.backtest.provenance import (
 from hybrid_agent.execution.backtest.risk_tracker import PortfolioRiskTracker
 from hybrid_agent.execution.backtest.slippage import FixedSlippageModel, ZeroSlippageModel
 from hybrid_agent.execution.backtest.spread import SyntheticBarSpreadModel
+from hybrid_agent.execution.fx import FX_MAX_AGE, own_price_rates
 from hybrid_agent.features.chart_features import ChartFeatureExtractor
 from hybrid_agent.risk.policy import RiskEngine, SimpleFixedRateConverter
 from hybrid_agent.strategy.base import BaseStrategy, StrategyContext
@@ -76,6 +78,8 @@ class BacktestConfig:
     stop_loss_only_brackets_allowed: bool | None = True
     short_cfd_mandatory_protective_stop: bool | None = True
     daily_loss_reset_boundary: str | None = "UTC_MIDNIGHT"
+    # Rates to account_currency; only needed when the instrument's own price does not provide them
+    fx_rates: tuple[FXRateObservation, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -215,6 +219,9 @@ class _BaseStrategyAdapter:
             return ()
         clean_feats = {k: float(v) for k, v in features.items() if k != "__bar__"}
         equity = float(self._portfolio.get_total_equity(as_of=timestamp))
+        fx = self._portfolio.currency_converter.convert(
+            Decimal(1), self._spec.profit_currency, self._portfolio.account_currency, timestamp
+        )
         ctx = StrategyContext(
             symbol=symbol,
             bar=bar,
@@ -223,6 +230,7 @@ class _BaseStrategyAdapter:
             equity=equity,
             sentiment_score=self._sentiment_by_time.get(bar.end_time, 0.0),
             allow_short=self._allow_short,
+            fx_rate=float(fx.effective_rate),
         )
         proposed = self._strategy.on_bar(ctx, self._spec)
         return (proposed,) if proposed is not None else ()
@@ -259,7 +267,12 @@ class BacktestRunner:
 
         clock = SimulationClock()
         event_queue = EventQueue(clock=clock)
-        converter = TimestampedCurrencyConverter(pivot_currency=acct_curr)
+        converter = TimestampedCurrencyConverter(
+            default_max_age=FX_MAX_AGE, pivot_currency=acct_curr
+        )
+        converter.add_rates(
+            list(self.config.fx_rates or own_price_rates(ordered_bars, self.spec, acct_curr))
+        )
         portfolio = Portfolio(
             account_currency=acct_curr,
             currency_converter=converter,
@@ -282,7 +295,9 @@ class BacktestRunner:
             risk_engine = RiskEngine(settings=settings, converter=risk_converter)
 
         comm_model = (
-            PercentageCommissionModel(self.config.commission_rate, acct_curr)
+            PercentageCommissionModel(
+                self.config.commission_rate, acct_curr, charge_in_quote_currency=True
+            )
             if self.config.commission_rate > 0
             else ZeroCommissionModel()
         )

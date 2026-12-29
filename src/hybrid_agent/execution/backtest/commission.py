@@ -643,7 +643,8 @@ class PercentageCommissionModel(_TransactionalCommissionMixin, CommissionModel):
     """Percentage of notional value commission model with order-level min/max caps.
 
     Fee = fill_price * fill_quantity * contract_size * percentage_rate.
-    Requires an explicit currency.
+    Requires an explicit currency. With charge_in_quote_currency, a fill with an instrument spec is
+    charged in that spec's quote currency instead, since that is what its notional is measured in.
 
     Order-Level Semantics across Partial Fills:
     - min_per_order is assessed on the first accepted fill.
@@ -659,6 +660,8 @@ class PercentageCommissionModel(_TransactionalCommissionMixin, CommissionModel):
         currency: str,
         min_per_order: Decimal | float | str | None = None,
         max_per_order: Decimal | float | str | None = None,
+        *,
+        charge_in_quote_currency: bool = False,
     ) -> None:
         rate = _to_decimal(percentage_rate, "percentage_rate")
         if rate < Decimal(0):
@@ -688,6 +691,7 @@ class PercentageCommissionModel(_TransactionalCommissionMixin, CommissionModel):
 
         self._percentage_rate = rate
         self._currency = curr
+        self._charge_in_quote_currency = charge_in_quote_currency
         self._min_per_order = min_fee
         self._max_per_order = max_fee
 
@@ -725,6 +729,11 @@ class PercentageCommissionModel(_TransactionalCommissionMixin, CommissionModel):
             if (spec is not None and spec.contract_size > 0)
             else Decimal(1)
         )
+
+    def _fee_currency(self, spec: InstrumentSpecification | None) -> str:
+        if self._charge_in_quote_currency and spec is not None:
+            return spec.quote_currency.upper()
+        return self._currency
 
     def _calc_incremental(
         self,
@@ -807,7 +816,7 @@ class PercentageCommissionModel(_TransactionalCommissionMixin, CommissionModel):
         )
         if incremental_fee == Decimal(0):
             return Decimal(0), None
-        return incremental_fee, self._currency
+        return incremental_fee, self._fee_currency(spec)
 
     def commit_commission(
         self,
@@ -851,7 +860,7 @@ class PercentageCommissionModel(_TransactionalCommissionMixin, CommissionModel):
         self._order_cumulative_raw[order.id] = new_raw
         self._order_cumulative_charged[order.id] = new_charged
 
-        result_curr = self._currency if incremental_fee > Decimal(0) else None
+        result_curr = self._fee_currency(spec) if incremental_fee > Decimal(0) else None
         if fill_id is not None:
             self._committed_fills[fill_id] = (
                 order.id,

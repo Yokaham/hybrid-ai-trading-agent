@@ -1,6 +1,7 @@
 """Read-only experiment observability readers for the web API and dashboard."""
 
 import json
+import math
 from pathlib import Path
 from typing import Any
 
@@ -120,8 +121,25 @@ def get_experiment_overview(experiments_dir: Path, experiment_id: str) -> dict[s
     }
 
 
-def _position_details(p: dict[str, Any]) -> dict[str, Any]:
-    """Convert a saved position (decimal strings) to numbers and derive its unrealized P&L."""
+def _or_none(value: float) -> float | None:
+    """NaN is not valid JSON; an amount without a known exchange rate is reported as null."""
+    return None if math.isnan(value) else value
+
+
+def _rate_to_account(broker_state: dict[str, Any], currency: str, account_currency: str) -> float:
+    """Look up the exchange rate PaperBroker saved with its state."""
+    if currency == account_currency:
+        return 1.0
+    for r in broker_state.get("fx_rates") or []:
+        if (r["base"], r["quote"]) == (currency, account_currency):
+            return float(r["rate"])
+        if (r["base"], r["quote"]) == (account_currency, currency):
+            return 1.0 / float(r["rate"])
+    return math.nan
+
+
+def _position_details(p: dict[str, Any], fx_rate: float) -> dict[str, Any]:
+    """Convert a saved position (decimal strings) to numbers with P&L in the account currency."""
     quantity = float(p["quantity"])
     entry = float(p["average_entry_price"])
     current = float(p["current_price"])
@@ -132,11 +150,10 @@ def _position_details(p: dict[str, Any]) -> dict[str, Any]:
         "quantity": quantity,
         "average_entry_price": entry,
         "current_price": current,
-        "unrealized_pnl": (current - entry)
-        * quantity
-        * float(p.get("contract_size", 1.0))
-        * direction,
-        "realized_pnl": float(p.get("realized_pnl", 0.0)),
+        "unrealized_pnl": _or_none(
+            (current - entry) * quantity * float(p.get("contract_size", 1.0)) * direction * fx_rate
+        ),
+        "realized_pnl": _or_none(float(p.get("realized_pnl", 0.0)) * fx_rate),
     }
 
 
@@ -151,11 +168,16 @@ def _extract_slot_details(
     # Keys below mirror PaperBroker.snapshot_paper_state()
     broker_state = sdata.get("broker_state") or {}
     cash_balances = broker_state.get("cashbook_balances") or {}
+
+    def rate(currency: str | None) -> float:
+        return _rate_to_account(broker_state, currency or account_currency, account_currency)
+
     cash_bal = float(report_strat.get("cash_balance", cash_balances.get(account_currency, 0.0)))
 
     reservations = broker_state.get("risk_reservations") or []
     reserved_cash = sum(
-        float(r.get("reserved_principal", 0.0)) + float(r.get("reserved_fee", 0.0))
+        float(r.get("reserved_principal", 0.0))
+        + (_or_none(float(r.get("reserved_fee", 0.0)) * rate(r.get("fee_currency"))) or 0.0)
         for r in reservations
     )
     reserved_risk = sum(float(r.get("monetary_risk", 0.0)) for r in reservations)
@@ -176,7 +198,7 @@ def _extract_slot_details(
         for o in broker_state.get("active_orders") or []
     ]
     open_positions = [
-        _position_details(p)
+        _position_details(p, rate(p.get("profit_currency")))
         for p in (broker_state.get("positions") or {}).values()
         if float(p.get("quantity", 0.0)) > 0.0
     ]

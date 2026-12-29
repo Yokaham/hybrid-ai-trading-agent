@@ -153,8 +153,9 @@ class ScalpingStrategy(BaseStrategy):
         if stop_dist <= 0.0 or math.isnan(stop_dist):
             return None
 
-        risk_qty = (ctx.equity * self.risk_per_trade_pct) / (stop_dist * spec.contract_size)
-        notional_qty = (ctx.equity * self.max_position_size_pct) / (entry * spec.contract_size)
+        unit_value = spec.contract_size * ctx.fx_rate  # account currency per 1.0 of price
+        risk_qty = (ctx.equity * self.risk_per_trade_pct) / (stop_dist * unit_value)
+        notional_qty = (ctx.equity * self.max_position_size_pct) / (entry * unit_value)
         qty = _round_volume(min(risk_qty, notional_qty), spec.min_volume, spec.volume_step)
         if qty <= 0.0:
             return None

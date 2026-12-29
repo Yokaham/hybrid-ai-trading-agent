@@ -5,10 +5,11 @@ from datetime import UTC, datetime, timedelta
 
 from hybrid_agent.config.settings import AppSettings
 from hybrid_agent.core.models import InstrumentSpecification, Timeframe
-from hybrid_agent.data.news import YahooNewsProvider
+from hybrid_agent.data.news import YahooNewsProvider, strip_broker_suffix
 from hybrid_agent.data.providers.yahoo import YahooFinanceHistoricalProvider
 from hybrid_agent.execution.backtest import AccountingClassification, BacktestConfig, BacktestRunner
 from hybrid_agent.execution.brokers import MT5Broker, MT5Config, PaperBroker
+from hybrid_agent.execution.fx import currency_converter_for, historical_fx_rates
 from hybrid_agent.execution.live_runner import LiveTradingAgent
 from hybrid_agent.features.sentiment import (
     FinancialLexiconSentimentScorer,
@@ -16,7 +17,7 @@ from hybrid_agent.features.sentiment import (
 )
 from hybrid_agent.models import LightGBMSignalModel
 from hybrid_agent.models.optimizer import WalkForwardOptimizer
-from hybrid_agent.risk.policy import RiskEngine, SimpleFixedRateConverter
+from hybrid_agent.risk.policy import RiskEngine
 from hybrid_agent.strategy import HybridAIStrategy, TrendMomentumStrategy
 
 
@@ -41,11 +42,24 @@ def _load_default_ml_model(
     return None
 
 
+_FX_CURRENCIES = frozenset({"USD", "EUR", "GBP", "JPY", "CHF", "CAD", "AUD", "NZD"})
+
+
+def _quote_currency(symbol: str) -> str:
+    """Return the currency a symbol is priced in: USDJPY, USDJPY=X, BTC-JPY -> JPY; else USD."""
+    pair = strip_broker_suffix(symbol).removesuffix("=X")
+    quote = pair.rsplit("-", 1)[1] if "-" in pair else (pair[3:] if len(pair) == 6 else "")
+    return quote if quote in _FX_CURRENCIES else "USD"
+
+
 def default_spec(symbol: str) -> InstrumentSpecification:
     """Create a realistic LINEAR InstrumentSpecification per asset class."""
     clean = symbol.strip().upper()
-    if len(clean) == 6 and clean.isalpha():
-        is_jpy = clean.endswith("JPY")
+    quote = _quote_currency(clean)
+    fx_pair = strip_broker_suffix(clean).removesuffix("=X")
+    is_fx = len(fx_pair) == 6 and {fx_pair[:3], fx_pair[3:]} <= _FX_CURRENCIES
+    if is_fx or (len(clean) == 6 and clean.isalpha()):
+        is_jpy = quote == "JPY"
         return InstrumentSpecification(
             symbol=clean,
             tick_size=0.001 if is_jpy else 0.0001,
@@ -53,8 +67,8 @@ def default_spec(symbol: str) -> InstrumentSpecification:
             min_volume=0.01,
             volume_step=0.01,
             price_precision=3 if is_jpy else 5,
-            profit_currency="USD",
-            quote_currency="USD",
+            profit_currency=quote,
+            quote_currency=quote,
             base_currency=clean[:3],
         )
     if any(tok in clean for tok in ("BTC", "ETH", "SOL", "-USD")):
@@ -65,8 +79,8 @@ def default_spec(symbol: str) -> InstrumentSpecification:
             min_volume=0.0001,
             volume_step=0.0001,
             price_precision=2,
-            profit_currency="USD",
-            quote_currency="USD",
+            profit_currency=quote,
+            quote_currency=quote,
             base_currency=clean.split("-")[0][:5],
         )
     return InstrumentSpecification(
@@ -233,11 +247,13 @@ def main(argv: list[str] | None = None) -> int:
         tf = Timeframe.from_string(args.timeframe)
         end = datetime.now(UTC)
         start = end - timedelta(days=args.days)
-        bars = YahooFinanceHistoricalProvider().get_historical_bars(args.symbol, tf, start, end)
+        provider = YahooFinanceHistoricalProvider()
+        bars = provider.get_historical_bars(args.symbol, tf, start, end)
         spec = default_spec(args.symbol)
         cfg = BacktestConfig(
             initial_cash=getattr(args, "cash", 10_000.0),
             accounting_classification=AccountingClassification.LINEAR_CFD,
+            fx_rates=historical_fx_rates(provider, spec, "USD", tf, start, end),
         )
         if args.command == "backtest":
             sentiment_map = None
@@ -281,7 +297,6 @@ def main(argv: list[str] | None = None) -> int:
     tf = Timeframe.from_string(args.timeframe)
     specs = {s.upper(): default_spec(s) for s in args.symbols}
     settings = AppSettings()
-    risk_engine = RiskEngine(settings=settings, converter=SimpleFixedRateConverter({"USD": 1.0}))
     news = YahooNewsProvider()
     scorer = FinancialLexiconSentimentScorer()
     strategy = HybridAIStrategy(
@@ -304,7 +319,9 @@ def main(argv: list[str] | None = None) -> int:
             agent = LiveTradingAgent(
                 broker=mt5_broker,
                 strategy=strategy,
-                risk_engine=risk_engine,
+                risk_engine=RiskEngine(
+                    settings, currency_converter_for(mt5_broker, settings.account_currency)
+                ),
                 specs=specs,
                 news_provider=news,
                 sentiment_scorer=scorer,
@@ -320,7 +337,9 @@ def main(argv: list[str] | None = None) -> int:
         agent = LiveTradingAgent(
             broker=paper,
             strategy=strategy,
-            risk_engine=risk_engine,
+            risk_engine=RiskEngine(
+                settings, currency_converter_for(paper, settings.account_currency)
+            ),
             specs=specs,
             news_provider=news,
             sentiment_scorer=scorer,

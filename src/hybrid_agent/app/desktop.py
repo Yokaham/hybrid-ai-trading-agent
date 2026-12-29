@@ -29,13 +29,14 @@ from hybrid_agent.execution.brokers import (
     MT5Config,
     PaperBroker,
 )
+from hybrid_agent.execution.fx import currency_converter_for, historical_fx_rates
 from hybrid_agent.execution.live_runner import LiveTradingAgent
 from hybrid_agent.features.sentiment import (
     SentimentResult,
     SentimentTimelineBuilder,
 )
 from hybrid_agent.models.optimizer import OptimizationResult, WalkForwardOptimizer
-from hybrid_agent.risk.policy import RiskEngine, SimpleFixedRateConverter
+from hybrid_agent.risk.policy import RiskEngine
 from hybrid_agent.strategy import HybridAIStrategy, TrendMomentumStrategy
 
 
@@ -166,6 +167,7 @@ class BotController:
         cfg = BacktestConfig(
             initial_cash=initial_cash,
             accounting_classification=AccountingClassification.LINEAR_CFD,
+            fx_rates=historical_fx_rates(self.data_provider, spec, "USD", tf, start, end),
         )
         sentiment_map = None
         if with_news:
@@ -186,7 +188,10 @@ class BotController:
         clean_sym = symbol.strip().upper()
         bars = self.data_provider.get_historical_bars(clean_sym, tf, start, end)
         spec = default_spec(clean_sym)
-        cfg = BacktestConfig(accounting_classification=AccountingClassification.LINEAR_CFD)
+        cfg = BacktestConfig(
+            accounting_classification=AccountingClassification.LINEAR_CFD,
+            fx_rates=historical_fx_rates(self.data_provider, spec, "USD", tf, start, end),
+        )
         return WalkForwardOptimizer(cfg, spec).optimize(bars, n_trials=trials)
 
     def fetch_and_score_news(self, symbol: str) -> tuple[SentimentResult, list[NewsArticle]]:
@@ -572,7 +577,10 @@ class TradingBotApp:
     def _build_live_agent(self) -> LiveTradingAgent:
         assert self.controller.broker is not None
         settings = AppSettings()
-        risk = RiskEngine(settings=settings, converter=SimpleFixedRateConverter({"USD": 1.0}))
+        risk = RiskEngine(
+            settings=settings,
+            converter=currency_converter_for(self.controller.broker, settings.account_currency),
+        )
         base = TrendMomentumStrategy()
         from hybrid_agent.models import ExperienceStore, LightGBMSignalModel, SymbolModelManager
 

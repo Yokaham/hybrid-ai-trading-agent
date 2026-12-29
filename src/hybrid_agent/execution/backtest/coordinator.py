@@ -667,7 +667,13 @@ class EngineCoordinator:
                 )
                 prev_realized = self._last_realized_by_curr.get(spec.profit_currency, Decimal(0))
                 if curr_realized != prev_realized:
-                    self._trade_pnls.append(float(curr_realized - prev_realized))
+                    pnl = self.portfolio.currency_converter.convert(
+                        curr_realized - prev_realized,
+                        spec.profit_currency,
+                        self.portfolio.account_currency,
+                        as_of=t_proc,
+                    )
+                    self._trade_pnls.append(float(pnl.converted_amount))
                     self._last_realized_by_curr[spec.profit_currency] = curr_realized
 
                 downstream.append((pevt, EventPriority.LEDGER_RECONCILIATION))

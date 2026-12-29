@@ -21,6 +21,7 @@ from hybrid_agent.app.observability import (
 )
 from hybrid_agent.config.settings import AppSettings
 from hybrid_agent.core.models import Position, Timeframe
+from hybrid_agent.execution.fx import currency_converter_for
 from hybrid_agent.execution.live_runner import LiveTradingAgent
 from hybrid_agent.models import (
     ExperienceStore,
@@ -28,7 +29,7 @@ from hybrid_agent.models import (
     OllamaLifecycleManager,
     SymbolModelManager,
 )
-from hybrid_agent.risk.policy import RiskEngine, SimpleFixedRateConverter
+from hybrid_agent.risk.policy import RiskEngine
 from hybrid_agent.strategy import HybridAIStrategy, TrendMomentumStrategy
 
 _DASHBOARD_HTML = """<!DOCTYPE html>
@@ -416,11 +417,13 @@ class WebBotRuntime:
                 except Exception as exc:  # noqa: BLE001
                     self.log(f"Auto-train skipped: {exc}")
 
+            settings = AppSettings()
+            assert self.controller.broker is not None
             risk = RiskEngine(
-                settings=AppSettings(), converter=SimpleFixedRateConverter({"USD": 1.0})
+                settings=settings,
+                converter=currency_converter_for(self.controller.broker, settings.account_currency),
             )
             strat = HybridAIStrategy(base_strategy=TrendMomentumStrategy(), ml_model=ml_model)
-            assert self.controller.broker is not None
             agent = LiveTradingAgent(
                 broker=self.controller.broker,
                 strategy=strat,

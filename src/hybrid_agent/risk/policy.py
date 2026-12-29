@@ -39,7 +39,7 @@ from hybrid_agent.core.constants import (
     UnsupportedValuationModelError,
     ValuationModel,
 )
-from hybrid_agent.core.models import InstrumentSpecification, Order, Tick
+from hybrid_agent.core.models import Bar, InstrumentSpecification, Order, Tick
 
 
 class CurrencyConverter(ABC):
@@ -49,6 +49,9 @@ class CurrencyConverter(ABC):
     def convert(self, amount: float, from_currency: str, to_currency: str) -> float:
         """Converts an amount from one currency to another."""
         raise NotImplementedError
+
+    def observe_bar(self, bar: Bar, spec: InstrumentSpecification) -> None:
+        """Optionally learn an exchange rate from a newly closed bar."""
 
 
 class SimpleFixedRateConverter(CurrencyConverter):
