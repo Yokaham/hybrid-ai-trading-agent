@@ -4,6 +4,8 @@ import json
 from pathlib import Path
 from typing import Any
 
+from hybrid_agent.core.constants import OrderSide
+
 _STRATEGY_DESCRIPTIONS: dict[str, str] = {
     "strategy_a_technical": "Strategy A — Pure Technical Analysis (no news/intel, no ML)",
     "strategy_b_intel": "Strategy B — Technical Analysis + Market Intelligence (no ML)",
@@ -118,26 +120,47 @@ def get_experiment_overview(experiments_dir: Path, experiment_id: str) -> dict[s
     }
 
 
+def _position_details(p: dict[str, Any]) -> dict[str, Any]:
+    """Convert a saved position (decimal strings) to numbers and derive its unrealized P&L."""
+    quantity = float(p["quantity"])
+    entry = float(p["average_entry_price"])
+    current = float(p["current_price"])
+    direction = 1.0 if p.get("side") == OrderSide.BUY.value else -1.0
+    return {
+        "symbol": p.get("symbol"),
+        "side": p.get("side"),
+        "quantity": quantity,
+        "average_entry_price": entry,
+        "current_price": current,
+        "unrealized_pnl": (current - entry)
+        * quantity
+        * float(p.get("contract_size", 1.0))
+        * direction,
+        "realized_pnl": float(p.get("realized_pnl", 0.0)),
+    }
+
+
 def _extract_slot_details(
     exp_dir: Path,
     sid: str,
     sdata: dict[str, Any],
     report_strat: dict[str, Any],
     model_registry: dict[str, Any],
+    account_currency: str = "USD",
 ) -> dict[str, Any]:
+    # Keys below mirror PaperBroker.snapshot_paper_state()
     broker_state = sdata.get("broker_state") or {}
-    portfolio = broker_state.get("portfolio") or {}
-    cash_balances = ((portfolio.get("cashbook") or {}).get("balances")) or {}
-    acct_curr = str(portfolio.get("account_currency", "USD")).upper()
-    cash_bal = float(report_strat.get("cash_balance", cash_balances.get(acct_curr, 0.0)))
+    cash_balances = broker_state.get("cashbook_balances") or {}
+    cash_bal = float(report_strat.get("cash_balance", cash_balances.get(account_currency, 0.0)))
 
-    risk_tracker = broker_state.get("risk_tracker") or {}
-    reservations = risk_tracker.get("reservations") or {}
-    reserved_cash = sum(float(r.get("reserved_cash", 0.0)) for r in reservations.values())
-    reserved_risk = sum(float(r.get("reserved_risk", 0.0)) for r in reservations.values())
+    reservations = broker_state.get("risk_reservations") or []
+    reserved_cash = sum(
+        float(r.get("reserved_principal", 0.0)) + float(r.get("reserved_fee", 0.0))
+        for r in reservations
+    )
+    reserved_risk = sum(float(r.get("monetary_risk", 0.0)) for r in reservations)
     avail_cash = max(0.0, cash_bal - reserved_cash)
 
-    om_orders = ((broker_state.get("order_manager") or {}).get("orders")) or {}
     pending_orders = [
         {
             "id": o.get("id"),
@@ -150,23 +173,12 @@ def _extract_slot_details(
             "take_profit_price": o.get("take_profit_price"),
             "status": o.get("status"),
         }
-        for o in om_orders.values()
-        if str(o.get("status", "")).upper() not in ("FILLED", "CANCELLED", "REJECTED", "EXPIRED")
+        for o in broker_state.get("active_orders") or []
     ]
-
-    pos_map = ((portfolio.get("positions") or {}).get("positions")) or {}
     open_positions = [
-        {
-            "symbol": p.get("symbol"),
-            "side": p.get("side"),
-            "quantity": p.get("quantity"),
-            "average_entry_price": p.get("average_entry_price"),
-            "current_price": p.get("current_price"),
-            "unrealized_pnl": p.get("unrealized_pnl"),
-            "realized_pnl": p.get("realized_pnl"),
-        }
-        for p in pos_map.values()
-        if float(p.get("quantity", 0.0)) > 0.0 and not p.get("is_closed", False)
+        _position_details(p)
+        for p in (broker_state.get("positions") or {}).values()
+        if float(p.get("quantity", 0.0)) > 0.0
     ]
 
     closed_trades = list(broker_state.get("closed_trades") or [])[-50:]
@@ -234,6 +246,9 @@ def get_experiment_strategies(experiments_dir: Path, experiment_id: str) -> dict
     report_strats = (report or {}).get("strategies") or {}
     model_registry = (state or report or {}).get("model_registry") or {}
 
+    config = (state or {}).get("config") or {}
+    account_currency = str(config.get("account_currency") or "USD").upper()
+
     strategies: dict[str, Any] = {}
     for sid in _VALID_STRATEGY_IDS:
         strategies[sid] = _extract_slot_details(
@@ -242,6 +257,7 @@ def get_experiment_strategies(experiments_dir: Path, experiment_id: str) -> dict
             saved_slots.get(sid) or {},
             report_strats.get(sid) or {},
             model_registry,
+            account_currency,
         )
     return {"experiment_id": experiment_id, "strategies": strategies}
 
