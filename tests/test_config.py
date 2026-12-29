@@ -1,6 +1,7 @@
 """Unit tests for configuration and safety invariants."""
 
 import unittest
+from pathlib import Path
 
 from pydantic import ValidationError
 
@@ -28,6 +29,21 @@ class TestConfig(unittest.TestCase):
         """Asserts that setting app_env to LIVE raises a ValidationError."""
         with self.assertRaises(ValidationError):
             AppSettings(app_env=ExecutionMode.LIVE)
+
+    def test_env_example_matches_default_risk_limits(self) -> None:
+        """Copying .env.example to .env must not change the documented risk limits."""
+        example = Path(__file__).resolve().parents[1] / ".env.example"
+        text = example.read_text(encoding="utf-8")
+        settings = AppSettings(_env_file=example)  # type: ignore[call-arg]
+        for name in (
+            "max_daily_loss_pct",
+            "max_drawdown_limit_pct",
+            "max_risk_per_trade_pct",
+            "max_position_size_pct",
+        ):
+            with self.subTest(name=name):
+                self.assertIn(f"{name.upper()}=", text)
+                self.assertEqual(getattr(settings, name), AppSettings.model_fields[name].default)
 
 
 if __name__ == "__main__":
