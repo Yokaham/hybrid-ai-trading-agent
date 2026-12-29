@@ -12,7 +12,7 @@ from hybrid_agent.core.models import (
     Position,
     Timeframe,
 )
-from hybrid_agent.data.base import HistoricalMarketDataProvider
+from hybrid_agent.data.base import HistoricalMarketDataProvider, lookback_start
 from hybrid_agent.execution.backtest.bracket import Bracket, BracketOrderRole, BracketStatus
 from hybrid_agent.execution.backtest.commission import (
     PercentageCommissionModel,
@@ -149,7 +149,7 @@ class PaperBroker(BaseBroker):
         if self.data_provider is None:
             return []
         end = datetime.now(UTC)
-        start = end - timeframe.timedelta * max(count + 10, 60)
+        start = lookback_start(end, timeframe, max(count + 10, 60))
         bars = self.data_provider.get_historical_bars(symbol, timeframe, start, end)
         return bars[-count:]
 

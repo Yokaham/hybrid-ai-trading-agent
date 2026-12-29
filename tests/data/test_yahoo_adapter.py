@@ -1,7 +1,7 @@
 """Deterministic unit tests for YahooFinanceHistoricalProvider using mocked provider responses."""
 
 import unittest
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from unittest.mock import MagicMock, patch
 
 import pandas as pd
@@ -136,6 +136,34 @@ class TestYahooFinanceHistoricalProvider(unittest.TestCase):
 
         bars = self.provider.get_historical_bars("AAPL", Timeframe.D1, self.start, self.end)
         self.assertEqual(bars, [])
+
+    @patch("yfinance.Ticker")
+    def test_intraday_request_includes_today_and_omits_forming_bar(
+        self, mock_ticker_cls: MagicMock
+    ) -> None:
+        """Intraday queries keep exact times (not midnight) and never return an unclosed bar."""
+        now = datetime.now(UTC)
+        forming = now - timedelta(minutes=20)
+        closed = forming - timedelta(hours=1)
+        mock_df = pd.DataFrame(
+            {
+                "Open": [100.0, 101.0],
+                "High": [105.0, 106.0],
+                "Low": [99.0, 100.0],
+                "Close": [104.0, 105.0],
+                "Volume": [1000.0, 10.0],
+            },
+            index=pd.DatetimeIndex([closed, forming]),
+        )
+        mock_history = mock_ticker_cls.return_value.history
+        mock_history.return_value = mock_df
+        start = now - timedelta(days=3)
+
+        bars = self.provider.get_historical_bars("BTC-USD", Timeframe.H1, start, now)
+
+        self.assertEqual(mock_history.call_args.kwargs["start"], start)
+        self.assertEqual(mock_history.call_args.kwargs["end"], now)
+        self.assertEqual([b.start_time for b in bars], [closed])
 
 
 if __name__ == "__main__":

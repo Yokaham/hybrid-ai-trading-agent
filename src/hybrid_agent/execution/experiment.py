@@ -25,6 +25,7 @@ from hybrid_agent.data.base import (
     HistoricalMarketDataProvider,
     ProviderConnectionError,
     ProviderRateLimitError,
+    lookback_start,
 )
 from hybrid_agent.data.news import BaseNewsProvider
 from hybrid_agent.data.providers.yahoo import YahooFinanceHistoricalProvider
@@ -588,7 +589,7 @@ class ForwardExperimentRunner:
             sym = raw_sym.upper()
             if sym not in self.specs:
                 continue
-            start = now_utc - tf.timedelta * max(self.config.bar_lookback + 10, 65)
+            start = lookback_start(now_utc, tf, max(self.config.bar_lookback + 10, 65))
             try:
                 bars = self._fetch_bars_with_retry(sym, tf, start, now_utc)
             except Exception as exc:  # noqa: BLE001
