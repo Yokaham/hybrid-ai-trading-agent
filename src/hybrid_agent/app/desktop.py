@@ -52,7 +52,7 @@ class AccountLinkParams:
     initial_paper_cash: float = 10_000.0
     api_key: str = ""
     api_secret: str = ""
-    exchange_id: str = "binance"
+    exchange_id: str = "bybit"
     sandbox: bool = True
 
 

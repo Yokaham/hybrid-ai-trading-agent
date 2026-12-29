@@ -1,5 +1,6 @@
 """CCXT multi-exchange crypto broker adapter (sandbox/testnet by default)."""
 
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -21,11 +22,16 @@ from hybrid_agent.execution.base import BaseBroker
 class CCXTConfig:
     """Configuration for CCXT crypto exchange connections."""
 
-    exchange_id: str = "binance"
+    exchange_id: str = "bybit"  # must support attached SL/TP; Binance does not via CCXT
     api_key: str = ""
     secret: str = ""
     sandbox: bool = True
     quote_currency: str = "USDT"
+
+
+def _client_order_id(order_id: str) -> str:
+    """Make an ID exchanges accept (Bybit: letters, digits, - and _, max 36), keeping its suffix."""
+    return re.sub(r"[^A-Za-z0-9_-]", "-", order_id)[-36:]
 
 
 class CCXTBroker(BaseBroker):
@@ -156,7 +162,7 @@ class CCXTBroker(BaseBroker):
             amount=float(order.quantity),
             price=float(order.limit_price) if order.limit_price is not None else None,
             params={
-                "clientOrderId": order.id,
+                "clientOrderId": _client_order_id(order.id),
                 **self._protective_params(ex, order),
             },
         )
