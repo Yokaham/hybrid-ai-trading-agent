@@ -15,32 +15,10 @@ from hybrid_agent.features.sentiment import (
     FinancialLexiconSentimentScorer,
     SentimentTimelineBuilder,
 )
-from hybrid_agent.models import LightGBMSignalModel
+from hybrid_agent.models import LightGBMSignalModel, SymbolModelManager
 from hybrid_agent.models.optimizer import WalkForwardOptimizer
 from hybrid_agent.risk.policy import RiskEngine
 from hybrid_agent.strategy import HybridAIStrategy, TrendMomentumStrategy
-
-
-def _load_default_ml_model(
-    symbol: str | None = None, timeframe: Timeframe = Timeframe.D1
-) -> LightGBMSignalModel | None:
-    from pathlib import Path
-
-    from hybrid_agent.models import SymbolModelManager
-
-    if symbol is not None:
-        mgr = SymbolModelManager()
-        if mgr.model_path(symbol, timeframe=timeframe).exists():
-            return LightGBMSignalModel.load(
-                mgr.model_path(symbol, timeframe=timeframe),
-                expected_timeframe=timeframe.value,
-            )
-
-    model_path = Path("data/models/hybrid_lgbm.pkl")
-    if model_path.exists():
-        return LightGBMSignalModel.load(model_path)
-    return None
-
 
 _FX_CURRENCIES = frozenset({"USD", "EUR", "GBP", "JPY", "CHF", "CAD", "AUD", "NZD"})
 
@@ -167,7 +145,7 @@ def main(argv: list[str] | None = None) -> int:
         specs = {s: default_spec(s) for s in syms}
         ml_models: dict[str, LightGBMSignalModel] = {}
         for s in syms:
-            loaded = _load_default_ml_model(s, timeframe=tf)
+            loaded = SymbolModelManager().load_existing(s, tf)
             if loaded is not None:
                 ml_models[s] = loaded
         runner = ForwardExperimentRunner(
@@ -235,7 +213,13 @@ def main(argv: list[str] | None = None) -> int:
         y_all = np.concatenate(y_parts)
         model = LightGBMSignalModel()
         report = model.fit(X_all, y_all)
-        model.save(args.out)
+        model.save(
+            args.out,
+            symbol="+".join(strip_broker_suffix(s) for s in args.symbols),
+            timeframe=tf.value,
+            val_accuracy=report.val_accuracy,
+            val_logloss=report.val_logloss,
+        )
         print(
             f"Saved trained GPU+CPU ensemble -> {args.out} "
             f"(device={report.device_used}, samples={report.samples}, pos_rate={report.positive_rate:.2%}, "
@@ -262,7 +246,7 @@ def main(argv: list[str] | None = None) -> int:
                 sentiment_map = SentimentTimelineBuilder().build(args.symbol, bars, articles)
             metrics = BacktestRunner(
                 cfg,
-                HybridAIStrategy(ml_model=_load_default_ml_model(args.symbol, timeframe=tf)),
+                HybridAIStrategy(ml_model=SymbolModelManager().load_existing(args.symbol, tf)),
                 spec,
             ).run(bars, sentiment_map)
             print(
@@ -301,7 +285,7 @@ def main(argv: list[str] | None = None) -> int:
     scorer = FinancialLexiconSentimentScorer()
     strategy = HybridAIStrategy(
         base_strategy=TrendMomentumStrategy(),
-        ml_model=_load_default_ml_model(),
+        ml_models=SymbolModelManager().models_for(list(specs), tf, print),
     )
 
     if args.broker == "mt5":

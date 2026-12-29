@@ -1,5 +1,6 @@
 """Hybrid AI strategy requiring unanimous positive affirmation across all decision engines."""
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
 from hybrid_agent.core.constants import OrderSide
@@ -24,7 +25,8 @@ class HybridAIStrategy(BaseStrategy):
     2. Higher-Timeframe Trend (`ctx.htf_trend`), if provided (!= 0), matches trade direction.
     3. News/Sentiment Engine (`ctx.sentiment_score`) positively affirms direction
        (or is non-opposing when `require_unanimous_consensus=False`).
-    4. Trained GPU+CPU ML Model (`ml_model`), if attached, positively affirms direction.
+    4. Trained GPU+CPU ML Model, if attached, positively affirms direction. Pass `ml_models`
+       (keyed by symbol) when trading several symbols; a symbol missing from it uses no model.
     """
 
     def __init__(
@@ -32,6 +34,7 @@ class HybridAIStrategy(BaseStrategy):
         *,
         base_strategy: BaseStrategy | None = None,
         ml_model: "LightGBMSignalModel | None" = None,
+        ml_models: "Mapping[str, LightGBMSignalModel] | None" = None,
         min_ml_long_prob: float = 0.52,
         max_ml_short_prob: float = 0.48,
         min_sentiment_for_long: float = 0.05,
@@ -41,6 +44,9 @@ class HybridAIStrategy(BaseStrategy):
     ) -> None:
         self.base_strategy = base_strategy or TrendMomentumStrategy()
         self.ml_model = ml_model
+        self.ml_models = (
+            {s.upper(): m for s, m in ml_models.items()} if ml_models is not None else None
+        )
         self.min_ml_long_prob = min_ml_long_prob
         self.max_ml_short_prob = max_ml_short_prob
         self.min_sentiment_for_long = min_sentiment_for_long
@@ -91,8 +97,11 @@ class HybridAIStrategy(BaseStrategy):
 
         # Engine 4: Trained GPU+CPU ML Model affirmation
         ml_prob: float | None = None
-        if self.ml_model is not None and self.ml_model.is_fitted:
-            ml_prob = self.ml_model.predict_up_probability(
+        model = (
+            self.ml_models.get(ctx.symbol.upper()) if self.ml_models is not None else self.ml_model
+        )
+        if model is not None and model.is_fitted:
+            ml_prob = model.predict_up_probability(
                 ctx.features,
                 sentiment_score=ctx.sentiment_score,
                 news_confidence=ctx.news_confidence,

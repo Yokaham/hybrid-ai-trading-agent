@@ -3,7 +3,7 @@
 import hashlib
 import logging
 import shutil
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -18,6 +18,8 @@ from hybrid_agent.models.experience import ExperienceStore
 from hybrid_agent.models.signal_model import LightGBMSignalModel, ModelTrainingReport
 
 logger = logging.getLogger(__name__)
+
+SHARED_MODEL_NAME = "hybrid_lgbm.pkl"  # written by the CLI `train` command
 
 
 class SymbolModelManager:
@@ -125,6 +127,55 @@ class SymbolModelManager:
             val_logloss=report.val_logloss,
         )
         return challenger, report
+
+    def load_existing(
+        self, symbol: str, timeframe: Timeframe = Timeframe.D1
+    ) -> LightGBMSignalModel | None:
+        """Load a saved model that was trained on this symbol and timeframe, whatever its age."""
+        path = self.model_path(symbol, timeframe=timeframe)
+        if path.exists():
+            return LightGBMSignalModel.load(path, expected_timeframe=timeframe.value)
+        shared_path = self.model_dir / SHARED_MODEL_NAME
+        if shared_path.exists():
+            shared = LightGBMSignalModel.load(shared_path)
+            meta = shared.metadata
+            if (
+                meta is not None
+                and meta.timeframe == timeframe.value
+                and strip_broker_suffix(symbol) in meta.symbol.split("+")
+            ):
+                return shared
+        return None
+
+    def models_for(
+        self,
+        symbols: Sequence[str],
+        timeframe: Timeframe,
+        log: Callable[[str], None] = logger.info,
+    ) -> dict[str, LightGBMSignalModel]:
+        """Get each symbol's own model, training where needed; symbols without one are left out."""
+        models: dict[str, LightGBMSignalModel] = {}
+        for symbol in symbols:
+            label = f"{symbol} ({timeframe.value})"
+            model: LightGBMSignalModel | None = None
+            try:
+                model, report = self.get_or_train(symbol, timeframe=timeframe)
+                if report is not None:
+                    log(
+                        f"Trained {label} model ({report.device_used}): "
+                        f"samples={report.samples}, val={report.val_accuracy:.1%}"
+                    )
+            except Exception as exc:  # noqa: BLE001
+                log(f"Could not train {label} model: {exc}")
+                try:
+                    model = self.load_existing(symbol, timeframe)
+                except Exception as load_exc:  # noqa: BLE001
+                    log(f"Could not load saved {label} model: {load_exc}")
+            if model is None:
+                log(f"No ML model for {label}: trading it on rules, trend and news only.")
+            else:
+                models[symbol.upper()] = model
+        return models
 
     def _fetch_history(self, symbol: str, timeframe: Timeframe) -> list[Bar]:
         end = datetime.now(UTC)

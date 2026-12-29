@@ -25,7 +25,6 @@ from hybrid_agent.execution.fx import currency_converter_for
 from hybrid_agent.execution.live_runner import LiveTradingAgent
 from hybrid_agent.models import (
     ExperienceStore,
-    LightGBMSignalModel,
     OllamaLifecycleManager,
     SymbolModelManager,
 )
@@ -405,17 +404,9 @@ class WebBotRuntime:
                 self.log(f"Qwen Market Researcher active ({active_llm}).")
 
             mgr = SymbolModelManager()
-            ml_model: LightGBMSignalModel | None = None
-            tf_enum = Timeframe.from_string(timeframe_str)
-            if symbols:
-                try:
-                    ml_model, rep = mgr.get_or_train(symbols[0], timeframe=tf_enum)
-                    if rep is not None:
-                        self.log(
-                            f"Trained {symbols[0]} ({tf_enum.value}) model ({rep.device_used}): val={rep.val_accuracy:.1%}"
-                        )
-                except Exception as exc:  # noqa: BLE001
-                    self.log(f"Auto-train skipped: {exc}")
+            ml_models = mgr.models_for(symbols, Timeframe.from_string(timeframe_str), self.log)
+            if self._stop_event.is_set():
+                return
 
             settings = AppSettings()
             assert self.controller.broker is not None
@@ -423,7 +414,7 @@ class WebBotRuntime:
                 settings=settings,
                 converter=currency_converter_for(self.controller.broker, settings.account_currency),
             )
-            strat = HybridAIStrategy(base_strategy=TrendMomentumStrategy(), ml_model=ml_model)
+            strat = HybridAIStrategy(base_strategy=TrendMomentumStrategy(), ml_models=ml_models)
             agent = LiveTradingAgent(
                 broker=self.controller.broker,
                 strategy=strat,
