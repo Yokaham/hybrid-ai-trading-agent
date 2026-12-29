@@ -14,6 +14,9 @@ from hybrid_agent.strategy.base import (
 )
 from hybrid_agent.strategy.trend_momentum import _round_to_tick, _round_volume
 
+# Bars of history the live bot looks at; backtests use the same window to get the same trend
+DEFAULT_BAR_LOOKBACK = 120
+
 
 def compute_htf_trend(bars: Sequence[Bar], factor: int = 4) -> int:
     """Compute Higher-Timeframe trend (+1 up, -1 down, 0 neutral) by aggregating `factor` bars."""
@@ -153,8 +156,9 @@ class ScalpingStrategy(BaseStrategy):
         if stop_dist <= 0.0 or math.isnan(stop_dist):
             return None
 
-        risk_qty = (ctx.equity * self.risk_per_trade_pct) / (stop_dist * spec.contract_size)
-        notional_qty = (ctx.equity * self.max_position_size_pct) / (entry * spec.contract_size)
+        unit_value = spec.contract_size * ctx.fx_rate  # account currency per 1.0 of price
+        risk_qty = (ctx.equity * self.risk_per_trade_pct) / (stop_dist * unit_value)
+        notional_qty = (ctx.equity * self.max_position_size_pct) / (entry * unit_value)
         qty = _round_volume(min(risk_qty, notional_qty), spec.min_volume, spec.volume_step)
         if qty <= 0.0:
             return None

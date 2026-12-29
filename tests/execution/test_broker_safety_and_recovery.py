@@ -1,11 +1,14 @@
 """Tests for Milestone D broker safety, limit routing, idempotency, and recovery."""
 
+import re
 from datetime import UTC, datetime
 from types import SimpleNamespace
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 
 import pytest
 
+from hybrid_agent.app.desktop import AccountLinkParams
+from hybrid_agent.app.web import WebBotRuntime
 from hybrid_agent.core.constants import OrderSide, OrderStatus, OrderType
 from hybrid_agent.core.models import Order
 from hybrid_agent.execution.brokers.alpaca import AlpacaBroker, AlpacaConfig
@@ -102,3 +105,81 @@ def test_ccxt_live_blocked_and_idempotency() -> None:
     assert broker._broker_order_ids["ord-lim-1"] == "ccxt-99"
     broker.submit_order(_sample_limit_order())
     assert mock_ex.create_order.call_count == 1
+
+
+def _protected_order(stop_loss: float | None = 95.0, take_profit: float | None = 110.0) -> Order:
+    now = datetime.now(UTC)
+    return Order(
+        id="ord-protected",
+        symbol="BTC/USDT",
+        side=OrderSide.BUY,
+        order_type=OrderType.MARKET,
+        quantity=0.01,
+        stop_loss_price=stop_loss,
+        take_profit_price=take_profit,
+        status=OrderStatus.APPROVED,
+        created_at=now,
+        updated_at=now,
+    )
+
+
+@pytest.mark.parametrize(
+    ("stop_loss", "take_profit", "expected"),
+    [
+        (95.0, 110.0, {"stopLoss": {"triggerPrice": 95.0}, "takeProfit": {"triggerPrice": 110.0}}),
+        (95.0, None, {"stopLoss": {"triggerPrice": 95.0}}),
+        (None, 110.0, {"takeProfit": {"triggerPrice": 110.0}}),
+    ],
+)
+def test_ccxt_attaches_protective_exits(
+    stop_loss: float | None, take_profit: float | None, expected: dict[str, object]
+) -> None:
+    mock_ex = MagicMock()
+    mock_ex.feature_value.return_value = {"price": True}
+    mock_ex.create_order.return_value = {"id": "ccxt-1", "status": "open"}
+    CCXTBroker(client=mock_ex).submit_order(_protected_order(stop_loss, take_profit))
+    params = mock_ex.create_order.call_args.kwargs["params"]
+    assert params == {"clientOrderId": "ord-protected", **expected}
+
+
+@pytest.mark.parametrize("support", [None, False])
+def test_ccxt_refuses_order_when_exits_cannot_be_attached(support: object) -> None:
+    mock_ex = MagicMock()
+    mock_ex.feature_value.return_value = support
+    broker = CCXTBroker(client=mock_ex)
+    with pytest.raises(RuntimeError, match="SAFETY BLOCK"):
+        broker.submit_order(_protected_order())
+    mock_ex.create_order.assert_not_called()
+    assert "ord-protected" not in broker._broker_order_ids
+
+
+def test_default_crypto_exchange_supports_attached_exits() -> None:
+    """The default exchange must be one the broker will actually place protected orders on."""
+    ccxt = pytest.importorskip("ccxt")
+    exchange_id = CCXTConfig().exchange_id
+    assert AccountLinkParams(broker_type="ccxt").exchange_id == exchange_id
+    exchange = getattr(ccxt, exchange_id)()
+    assert exchange.feature_value_by_type(
+        "swap", "linear", "createOrder", "attachedStopLossTakeProfit"
+    )
+
+
+def test_web_connect_defaults_to_same_crypto_exchange() -> None:
+    runtime = WebBotRuntime(api_token="t")
+    with patch.object(runtime.controller, "link_account", return_value=1.0) as link:
+        runtime.connect({"broker_type": "ccxt", "symbols": ["BTC/USDT:USDT"]})
+    assert link.call_args.args[0].exchange_id == CCXTConfig().exchange_id
+
+
+def test_ccxt_client_order_id_is_exchange_safe() -> None:
+    mock_ex = MagicMock()
+    mock_ex.create_order.return_value = {"id": "ccxt-1", "status": "open"}
+    broker = CCXTBroker(client=mock_ex)
+    order = _protected_order().model_copy(
+        update={"id": "scalp-1000PEPE/USDT:USDT-1234567-5d38e8", "symbol": "1000PEPE/USDT:USDT"}
+    )
+    broker.submit_order(order)
+    sent = mock_ex.create_order.call_args.kwargs["params"]["clientOrderId"]
+    assert re.fullmatch(r"[A-Za-z0-9_-]{1,36}", sent)
+    assert sent.endswith("-1234567-5d38e8")
+    assert broker._broker_order_ids[order.id] == "ccxt-1"

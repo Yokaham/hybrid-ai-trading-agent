@@ -1,5 +1,6 @@
 """CCXT multi-exchange crypto broker adapter (sandbox/testnet by default)."""
 
+import re
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any
@@ -21,11 +22,16 @@ from hybrid_agent.execution.base import BaseBroker
 class CCXTConfig:
     """Configuration for CCXT crypto exchange connections."""
 
-    exchange_id: str = "binance"
+    exchange_id: str = "bybit"  # must support attached SL/TP; Binance does not via CCXT
     api_key: str = ""
     secret: str = ""
     sandbox: bool = True
     quote_currency: str = "USDT"
+
+
+def _client_order_id(order_id: str) -> str:
+    """Make an ID exchanges accept (Bybit: letters, digits, - and _, max 36), keeping its suffix."""
+    return re.sub(r"[^A-Za-z0-9_-]", "-", order_id)[-36:]
 
 
 class CCXTBroker(BaseBroker):
@@ -125,6 +131,24 @@ class CCXTBroker(BaseBroker):
             )
         return bars
 
+    def _protective_params(self, ex: Any, order: Order) -> dict[str, Any]:
+        """Build attached stop-loss/take-profit params, refusing if the exchange can't hold them."""
+        params: dict[str, Any] = {}
+        if order.stop_loss_price is not None:
+            params["stopLoss"] = {"triggerPrice": float(order.stop_loss_price)}
+        if order.take_profit_price is not None:
+            params["takeProfit"] = {"triggerPrice": float(order.take_profit_price)}
+        if not params:
+            return params
+
+        ex.load_markets()
+        if not ex.feature_value(order.symbol, "createOrder", "attachedStopLossTakeProfit"):
+            raise RuntimeError(
+                f"SAFETY BLOCK: '{self.config.exchange_id}' cannot attach a stop-loss/take-profit "
+                f"to {order.symbol} orders, so the position would be unprotected. Order not sent."
+            )
+        return params
+
     def submit_order(self, order: Order) -> Order:
         if order.id in self._broker_order_ids:
             return order.model_copy(deep=True)
@@ -137,7 +161,10 @@ class CCXTBroker(BaseBroker):
             side=side_str,
             amount=float(order.quantity),
             price=float(order.limit_price) if order.limit_price is not None else None,
-            params={"clientOrderId": order.id},
+            params={
+                "clientOrderId": _client_order_id(order.id),
+                **self._protective_params(ex, order),
+            },
         )
         if isinstance(resp, dict) and resp.get("id"):
             self._broker_order_ids[order.id] = str(resp["id"])

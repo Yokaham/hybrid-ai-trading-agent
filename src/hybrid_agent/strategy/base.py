@@ -49,6 +49,7 @@ class StrategyContext:
     news_article_count: int = 0
     htf_trend: int = 0  # +1 higher-timeframe uptrend, -1 downtrend, 0 neutral/not provided
     allow_short: bool = True
+    fx_rate: float = 1.0  # account currency per 1 unit of the instrument's profit currency
 
 
 class BaseStrategy(ABC):

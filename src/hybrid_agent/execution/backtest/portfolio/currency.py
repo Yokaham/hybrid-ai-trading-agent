@@ -1,6 +1,7 @@
 """Timestamped historical currency converter and RiskEngine adapter."""
 
 import math
+from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from decimal import Decimal
@@ -117,17 +118,17 @@ class TimestampedCurrencyConverter:
         obs_list = self._rates.setdefault(pair_key, [])
 
         # Check for duplicate or conflicting timestamp
-        for existing in obs_list:
-            if existing.timestamp == observation.timestamp:
-                if existing.rate == observation.rate:
-                    return  # Idempotent duplicate
-                raise DuplicateFXObservationError(
-                    f"Conflicting FX rate observation for {pair_key[0]}/{pair_key[1]} at "
-                    f"{observation.timestamp.isoformat()}: existing {existing.rate} vs new {observation.rate}"
-                )
+        idx = bisect_left(obs_list, observation.timestamp, key=lambda x: x.timestamp)
+        if idx < len(obs_list) and obs_list[idx].timestamp == observation.timestamp:
+            existing = obs_list[idx]
+            if existing.rate == observation.rate:
+                return  # Idempotent duplicate
+            raise DuplicateFXObservationError(
+                f"Conflicting FX rate observation for {pair_key[0]}/{pair_key[1]} at "
+                f"{observation.timestamp.isoformat()}: existing {existing.rate} vs new {observation.rate}"
+            )
 
-        obs_list.append(observation)
-        obs_list.sort(key=lambda x: x.timestamp)
+        obs_list.insert(idx, observation)
 
     def add_rates(self, observations: list[FXRateObservation]) -> None:
         """Register multiple FX rate observations."""
@@ -142,14 +143,8 @@ class TimestampedCurrencyConverter:
         if not obs_list:
             return None
 
-        # Binary search / reverse scan for latest timestamp <= as_of
-        latest: FXRateObservation | None = None
-        for obs in obs_list:
-            if obs.timestamp <= as_of:
-                latest = obs
-            else:
-                break
-        return latest
+        idx = bisect_right(obs_list, as_of, key=lambda x: x.timestamp)
+        return obs_list[idx - 1] if idx > 0 else None
 
     def _pair_exists(self, base: str, quote: str) -> bool:
         """Check whether direct or inverse rate observations exist for the given pair."""

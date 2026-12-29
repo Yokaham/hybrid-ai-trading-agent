@@ -20,6 +20,7 @@ from hybrid_agent.data.base import ProviderConnectionError
 logger = logging.getLogger(__name__)
 
 _COMMON_FX_CURRENCIES = frozenset({"EUR", "USD", "GBP", "JPY", "CHF", "AUD", "CAD", "NZD"})
+_USD_QUOTES = frozenset({"USD", "USDT", "USDC"})
 _CFD_TO_YF_MAP: dict[str, str] = {
     "XAUUSD": "GC=F",
     "XAGUSD": "SI=F",
@@ -36,6 +37,10 @@ _CFD_TO_YF_MAP: dict[str, str] = {
 def strip_broker_suffix(symbol: str) -> str:
     """Normalize XM/broker suffixes such as EURUSD#, EURUSDm, XAUUSD.pro -> EURUSD, XAUUSD."""
     cleaned = symbol.strip().upper()
+    if "/" in cleaned:
+        # Exchange pairs such as BTC/USDT or BTC/USDT:USDT (futures) -> BTC-USD
+        base, quote = cleaned.split(":", 1)[0].split("/", 1)
+        return f"{base}-USD" if quote in _USD_QUOTES else f"{base}-{quote}"
     for sep in (".", "#"):
         if sep in cleaned:
             cleaned = cleaned.split(sep, 1)[0]

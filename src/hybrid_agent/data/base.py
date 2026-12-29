@@ -1,9 +1,28 @@
 """Market data provider interfaces and abstractions."""
 
+import math
 from abc import ABC, abstractmethod
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from hybrid_agent.core.models import Bar, Quote, Tick, Timeframe
+
+# Shortest regular session among supported markets (US equities, 6.5h); markets that trade
+# longer simply return more bars than requested.
+_MIN_SESSION_SECONDS = 6.5 * 3600.0
+_HOLIDAY_BUFFER_DAYS = 4
+
+
+def lookback_start(end: datetime, timeframe: Timeframe, bar_count: int) -> datetime:
+    """Return a start time early enough for `bar_count` bars despite nights, weekends & holidays."""
+    if bar_count <= 0:
+        raise ValueError(f"bar_count must be positive, got {bar_count}")
+    step = timeframe.timedelta
+    if step >= timedelta(days=7):
+        return end - step * (bar_count + 1)
+    session_seconds = min(step.total_seconds(), _MIN_SESSION_SECONDS)
+    trading_days = math.ceil(bar_count * session_seconds / _MIN_SESSION_SECONDS)
+    calendar_days = math.ceil(trading_days * 7 / 5) + _HOLIDAY_BUFFER_DAYS
+    return end - timedelta(days=calendar_days)
 
 
 class ProviderError(Exception):

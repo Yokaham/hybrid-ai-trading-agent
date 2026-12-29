@@ -1,5 +1,6 @@
 """Local paper-trading broker backed by Portfolio, FillEngine, OrderManager, and PortfolioRiskTracker."""
 
+from collections.abc import Sequence
 from datetime import UTC, datetime
 from decimal import Decimal
 from typing import Any
@@ -12,7 +13,7 @@ from hybrid_agent.core.models import (
     Position,
     Timeframe,
 )
-from hybrid_agent.data.base import HistoricalMarketDataProvider
+from hybrid_agent.data.base import HistoricalMarketDataProvider, lookback_start
 from hybrid_agent.execution.backtest.bracket import Bracket, BracketOrderRole, BracketStatus
 from hybrid_agent.execution.backtest.commission import (
     PercentageCommissionModel,
@@ -27,10 +28,10 @@ from hybrid_agent.execution.backtest.liquidity import (
 from hybrid_agent.execution.backtest.order_manager import OrderManager, OrderManagerError
 from hybrid_agent.execution.backtest.portfolio import (
     AccountingClassification,
+    FXRateObservation,
     LedgerEntry,
     LedgerEntryType,
     Portfolio,
-    TimestampedCurrencyConverter,
 )
 from hybrid_agent.execution.backtest.portfolio.positions import _PositionRecord
 from hybrid_agent.execution.backtest.risk_tracker import (
@@ -41,6 +42,7 @@ from hybrid_agent.execution.backtest.slippage import FixedSlippageModel, ZeroSli
 from hybrid_agent.execution.backtest.spread import SyntheticBarSpreadModel
 from hybrid_agent.execution.backtest.state import FillRecord
 from hybrid_agent.execution.base import BaseBroker
+from hybrid_agent.execution.fx import FX_MAX_AGE, MarketFXConverter, own_price_rates
 
 
 class PaperBroker(BaseBroker):
@@ -64,7 +66,9 @@ class PaperBroker(BaseBroker):
         self.specs: dict[str, InstrumentSpecification] = dict(specs or {})
         self.data_provider = data_provider
 
-        self.converter = TimestampedCurrencyConverter(pivot_currency=self.account_currency)
+        self.converter = MarketFXConverter(
+            self.account_currency, self._fetch_fx_bars if data_provider is not None else None
+        )
         self.portfolio = Portfolio(
             account_currency=self.account_currency,
             currency_converter=self.converter,
@@ -85,7 +89,9 @@ class PaperBroker(BaseBroker):
             )
 
         comm_model = (
-            PercentageCommissionModel(commission_rate, self.account_currency)
+            PercentageCommissionModel(
+                commission_rate, self.account_currency, charge_in_quote_currency=True
+            )
             if commission_rate > 0.0
             else ZeroCommissionModel()
         )
@@ -129,12 +135,49 @@ class PaperBroker(BaseBroker):
     def get_equity(self) -> float:
         return float(self.portfolio.get_total_equity(as_of=datetime.now(UTC)))
 
+    def _fetch_fx_bars(self, pair: str, as_of: datetime) -> Sequence[Bar]:
+        assert self.data_provider is not None
+        now = datetime.now(UTC)
+        bars = self.data_provider.get_historical_bars(
+            pair, Timeframe.H1, as_of - FX_MAX_AGE, max(as_of, now)
+        )
+        return [b for b in bars if b.end_time <= now]
+
+    def to_account_currency(self, amount: Decimal, currency: str) -> Decimal:
+        """Value an amount in the account currency at the current exchange rate."""
+        return self.converter.convert(
+            amount, currency, self.account_currency, datetime.now(UTC)
+        ).converted_amount
+
     def get_cash_balance(self, currency: str | None = None) -> float:
-        curr = (currency or self.account_currency).upper()
-        return float(self.portfolio.cashbook.get_balance(curr))
+        """Return one currency's balance, or all cash valued in the account currency."""
+        if currency is not None:
+            return float(self.portfolio.cashbook.get_balance(currency))
+        balances = self.portfolio.cashbook.get_all_balances()
+        return float(
+            sum((self.to_account_currency(v, c) for c, v in balances.items() if v), Decimal(0))
+        )
 
     def get_positions(self) -> list[Position]:
-        return self.portfolio.positions.get_open_positions()
+        """Return open positions with unrealized P&L in the account currency, as real brokers do."""
+        positions = self.portfolio.positions.get_open_positions()
+        currencies = {
+            r.symbol: r.profit_currency for r in self.portfolio.positions.get_open_records()
+        }
+        return [
+            p
+            if currencies[p.symbol].upper() == self.account_currency
+            else p.model_copy(
+                update={
+                    "unrealized_pnl": float(
+                        self.to_account_currency(
+                            Decimal(str(p.unrealized_pnl)), currencies[p.symbol]
+                        )
+                    )
+                }
+            )
+            for p in positions
+        ]
 
     def get_closed_trades(self) -> list[dict[str, Any]]:
         """Return individually completed trade records with symbol and realized PnL."""
@@ -149,7 +192,7 @@ class PaperBroker(BaseBroker):
         if self.data_provider is None:
             return []
         end = datetime.now(UTC)
-        start = end - timeframe.timedelta * max(count + 10, 60)
+        start = lookback_start(end, timeframe, max(count + 10, 60))
         bars = self.data_provider.get_historical_bars(symbol, timeframe, start, end)
         return bars[-count:]
 
@@ -202,6 +245,8 @@ class PaperBroker(BaseBroker):
         if bar_key in self._processed_bars:
             return 0
         self._processed_bars.add(bar_key)
+        if sym in self.specs:
+            self.converter.record(own_price_rates([bar], self.specs[sym], self.account_currency))
 
         self._bar_counter += 1
         active = self.order_manager.get_active_orders(symbol=sym)
@@ -418,6 +463,15 @@ class PaperBroker(BaseBroker):
                 }
                 for b in om_snap.brackets.values()
             ],
+            "fx_rates": [
+                {
+                    "base": o.base_currency,
+                    "quote": o.quote_currency,
+                    "rate": str(o.rate),
+                    "timestamp": o.timestamp.isoformat(),
+                }
+                for o in self.converter.latest_rates()
+            ],
             "cashbook_balances": {c: str(v) for c, v in p_snap.cashbook_balances.items()},
             "cumulative_realized_pnl": {
                 c: str(v) for c, v in p_snap.cumulative_realized_pnl.items()
@@ -523,6 +577,18 @@ class PaperBroker(BaseBroker):
         self.fill_engine._event_fill_counts = {
             str(k): int(v) for k, v in (state.get("fill_engine_counts") or {}).items()
         }
+
+        self.converter.record(
+            [
+                FXRateObservation(
+                    r["base"],
+                    r["quote"],
+                    Decimal(r["rate"]),
+                    datetime.fromisoformat(r["timestamp"]),
+                )
+                for r in state.get("fx_rates") or []
+            ]
+        )
 
         # Restore Portfolio
         self.portfolio.cashbook._balances = {

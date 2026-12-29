@@ -8,7 +8,7 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
 
-from hybrid_agent.core.constants import OrderStatus
+from hybrid_agent.core.constants import CurrencyConversionError, OrderStatus
 from hybrid_agent.core.models import Bar, InstrumentSpecification, Order, Timeframe
 from hybrid_agent.data.feed import MarketDataFeed
 from hybrid_agent.data.news import BaseNewsProvider
@@ -22,7 +22,7 @@ from hybrid_agent.models.experience import ExperienceStore
 from hybrid_agent.models.profit_allocator import ProfitAllocator
 from hybrid_agent.risk.policy import RiskEngine
 from hybrid_agent.strategy.base import BaseStrategy, StrategyContext
-from hybrid_agent.strategy.scalping import compute_htf_trend
+from hybrid_agent.strategy.scalping import DEFAULT_BAR_LOOKBACK, compute_htf_trend
 
 logger = logging.getLogger(__name__)
 
@@ -55,7 +55,7 @@ class LiveTradingAgent:
         sentiment_scorer: BaseSentimentScorer | None = None,
         experience_store: ExperienceStore | None = None,
         timeframe: Timeframe = Timeframe.H1,
-        bar_lookback: int = 120,
+        bar_lookback: int = DEFAULT_BAR_LOOKBACK,
         allow_short: bool = True,
         state_path: str | Path | None = None,
         audit_log_path: str | Path | None = None,
@@ -175,6 +175,8 @@ class LiveTradingAgent:
             if last_seen is not None and latest_bar.end_time <= last_seen:
                 continue
 
+            self.risk_engine.converter.observe_bar(latest_bar, spec)
+
             # 1. Process any newly closed bars on simulated brokers BEFORE evaluating new signals
             #    so orders submitted on bar t cannot fill on bar t (zero lookahead).
             if isinstance(self.broker, BarProcessingBroker):
@@ -198,6 +200,15 @@ class LiveTradingAgent:
             drawdown_pct = max(0.0, (self._peak_equity - equity) / self._peak_equity)
             daily_loss_pct = max(0.0, (self._day_open_equity - equity) / self._day_open_equity)
             open_positions = {p.symbol: p for p in self.broker.get_positions()}
+
+            try:
+                fx_rate = self.risk_engine.converter.convert(
+                    1.0, spec.profit_currency, self.risk_engine.settings.account_currency
+                )
+            except CurrencyConversionError as exc:
+                self._audit("fx_rate_missing", {"symbol": symbol, "reason": str(exc)})
+                logger.warning("Skipping %s: no usable exchange rate (%s)", symbol, exc)
+                continue
 
             fe = ChartFeatureExtractor()
             features: dict[str, float] = {}
@@ -242,6 +253,7 @@ class LiveTradingAgent:
                 news_article_count=news_count,
                 htf_trend=compute_htf_trend(closed_bars),
                 allow_short=self.allow_short,
+                fx_rate=fx_rate,
             )
             proposed = self.strategy.on_bar(ctx, spec)
             self._last_processed_bar_end[symbol] = latest_bar.end_time

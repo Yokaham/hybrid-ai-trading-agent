@@ -195,10 +195,11 @@ class TrendMomentumStrategy(BaseStrategy):
 
         # Size by risk budget and cap by max notional ceiling
         risk_budget = ctx.equity * self.risk_per_trade_pct
-        risk_qty = risk_budget / (stop_dist * spec.contract_size)
+        unit_value = spec.contract_size * ctx.fx_rate  # account currency per 1.0 of price
+        risk_qty = risk_budget / (stop_dist * unit_value)
 
         max_notional = ctx.equity * self.max_position_size_pct
-        notional_qty = max_notional / (entry * spec.contract_size)
+        notional_qty = max_notional / (entry * unit_value)
 
         raw_qty = min(risk_qty, notional_qty)
         qty = _round_volume(raw_qty, spec.min_volume, spec.volume_step)

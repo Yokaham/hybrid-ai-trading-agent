@@ -19,25 +19,27 @@ from pathlib import Path
 from typing import Any, Self
 
 from hybrid_agent.config.settings import AppSettings
-from hybrid_agent.core.constants import OrderStatus
+from hybrid_agent.core.constants import CurrencyConversionError, OrderStatus
 from hybrid_agent.core.models import Bar, InstrumentSpecification, Timeframe
 from hybrid_agent.data.base import (
     HistoricalMarketDataProvider,
     ProviderConnectionError,
     ProviderRateLimitError,
+    lookback_start,
 )
 from hybrid_agent.data.news import BaseNewsProvider
 from hybrid_agent.data.providers.yahoo import YahooFinanceHistoricalProvider
 from hybrid_agent.execution.backtest.portfolio import AccountingClassification, LedgerEntryType
 from hybrid_agent.execution.backtest.runner import compute_annualization_factor
 from hybrid_agent.execution.brokers.paper import PaperBroker
+from hybrid_agent.execution.fx import currency_converter_for
 from hybrid_agent.features.chart_features import ChartFeatureExtractor
 from hybrid_agent.features.sentiment import (
     BaseSentimentScorer,
     FinancialLexiconSentimentScorer,
 )
 from hybrid_agent.models.signal_model import LightGBMSignalModel
-from hybrid_agent.risk.policy import RiskEngine, SimpleFixedRateConverter
+from hybrid_agent.risk.policy import RiskEngine
 from hybrid_agent.strategy.base import BaseStrategy, SignalDirection, StrategyContext
 from hybrid_agent.strategy.hybrid_ml import HybridAIStrategy
 from hybrid_agent.strategy.scalping import compute_htf_trend
@@ -326,7 +328,7 @@ class ForwardExperimentRunner:
             )
             risk = RiskEngine(
                 settings=self.settings,
-                converter=SimpleFixedRateConverter({config.account_currency.upper(): 1.0}),
+                converter=currency_converter_for(broker, config.account_currency),
             )
             self.slots[sid] = _StrategySlot(
                 strategy_id=sid,
@@ -588,7 +590,7 @@ class ForwardExperimentRunner:
             sym = raw_sym.upper()
             if sym not in self.specs:
                 continue
-            start = now_utc - tf.timedelta * max(self.config.bar_lookback + 10, 65)
+            start = lookback_start(now_utc, tf, max(self.config.bar_lookback + 10, 65))
             try:
                 bars = self._fetch_bars_with_retry(sym, tf, start, now_utc)
             except Exception as exc:  # noqa: BLE001
@@ -729,6 +731,27 @@ class ForwardExperimentRunner:
                     shared_intel[sym] if slot.use_intelligence else (0.0, 0.0, 0)
                 )
                 open_pos = {p.symbol: p for p in slot.broker.get_positions()}.get(sym)
+                spec = self.specs[sym]
+                try:
+                    fx_rate = slot.risk_engine.converter.convert(
+                        1.0, spec.profit_currency, self.config.account_currency
+                    )
+                except CurrencyConversionError as exc:
+                    slot.decision_counts["RISK_REJECTED"] += 1
+                    self._log_decision(
+                        slot.strategy_id,
+                        {
+                            "ts": latest_bar.end_time.isoformat(),
+                            "received_at": now_utc.isoformat(),
+                            "symbol": sym,
+                            "decision": "RISK_REJECTED",
+                            "reason": f"No usable exchange rate: {exc}",
+                            "is_delayed": is_delayed,
+                            "observation_lag_seconds": lag_seconds,
+                            "equity": eq,
+                        },
+                    )
+                    continue
                 ctx = StrategyContext(
                     symbol=sym,
                     bar=latest_bar,
@@ -740,8 +763,8 @@ class ForwardExperimentRunner:
                     news_article_count=s_cnt,
                     htf_trend=compute_htf_trend(closed_bars),
                     allow_short=self.config.allow_short,
+                    fx_rate=fx_rate,
                 )
-                spec = self.specs[sym]
                 sig = slot.strategy.evaluate(ctx, spec)
                 proposed = slot.strategy.on_bar(ctx, spec)
 
@@ -853,11 +876,21 @@ class ForwardExperimentRunner:
             closed_trade_records = slot.broker.get_closed_trades()
             trade_pnls = [float(t["pnl"]) for t in closed_trade_records]
             realized = sum(trade_pnls)
-            gross_exp = sum(p.quantity * p.current_price * p.contract_size for p in positions)
+            gross_exp = float(
+                sum(
+                    (
+                        slot.broker.to_account_currency(
+                            r.quantity * r.current_price * r.contract_size, r.profit_currency
+                        )
+                        for r in slot.broker.portfolio.positions.get_open_records()
+                    ),
+                    Decimal(0),
+                )
+            )
             tx_costs = float(
                 sum(
                     (
-                        abs(e.amount)
+                        slot.broker.to_account_currency(abs(e.amount), e.currency)
                         for e in slot.broker.portfolio.ledger.get_entries()
                         if e.entry_type == LedgerEntryType.COMMISSION
                     ),

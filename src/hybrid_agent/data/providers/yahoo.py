@@ -1,7 +1,7 @@
 """Yahoo Finance historical market data provider adapter."""
 
 import logging
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 
 import pandas as pd
 import yfinance as yf
@@ -109,6 +109,7 @@ class YahooFinanceHistoricalProvider(HistoricalMarketDataProvider):
         Preserves original provider OHLCV values without inventing or clamping numbers.
         Propagates provider failures through ProviderConnectionError.
         Enforces half-open interval [start, end) where end boundary is strictly exclusive.
+        Intraday bars that have not closed yet are omitted.
         """
         start_utc = validate_utc_timestamp(start)
         end_utc = validate_utc_timestamp(end)
@@ -119,8 +120,11 @@ class YahooFinanceHistoricalProvider(HistoricalMarketDataProvider):
         yf_symbol = self.format_symbol(symbol)
         yf_interval = self.map_timeframe(timeframe)
 
-        start_param: str = start_utc.strftime("%Y-%m-%d")
-        end_param: str = end_utc.strftime("%Y-%m-%d")
+        # A date-only 'end' is exclusive, which would drop the whole current day of intraday bars.
+        start_param: str | datetime = start_utc.strftime("%Y-%m-%d")
+        end_param: str | datetime = end_utc.strftime("%Y-%m-%d")
+        if timeframe.timedelta < timedelta(days=1):
+            start_param, end_param = start_utc, end_utc
 
         try:
             ticker = yf.Ticker(yf_symbol)
@@ -149,10 +153,11 @@ class YahooFinanceHistoricalProvider(HistoricalMarketDataProvider):
 
         bars: list[Bar] = []
         step_delta = timeframe.timedelta
+        retrieved_at = datetime.now(UTC)
         prov = DataProvenance(
             source_name=self.name,
             source_type=DataSourceType.HISTORICAL,
-            retrieved_at=datetime.now(UTC),
+            retrieved_at=retrieved_at,
             is_synthetic=False,
             metadata={"raw_symbol": yf_symbol, "interval": yf_interval},
         )
@@ -163,6 +168,9 @@ class YahooFinanceHistoricalProvider(HistoricalMarketDataProvider):
 
             # Strictly filter to requested half-open time interval [start, end)
             if bar_start < start_utc or bar_start >= end_utc:
+                continue
+            # Skip the still-forming intraday bar: its prices are not final yet
+            if step_delta < timedelta(days=1) and bar_end > retrieved_at:
                 continue
 
             open_p = float(row["Open"])

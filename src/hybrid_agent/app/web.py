@@ -21,14 +21,14 @@ from hybrid_agent.app.observability import (
 )
 from hybrid_agent.config.settings import AppSettings
 from hybrid_agent.core.models import Position, Timeframe
+from hybrid_agent.execution.fx import currency_converter_for
 from hybrid_agent.execution.live_runner import LiveTradingAgent
 from hybrid_agent.models import (
     ExperienceStore,
-    LightGBMSignalModel,
     OllamaLifecycleManager,
     SymbolModelManager,
 )
-from hybrid_agent.risk.policy import RiskEngine, SimpleFixedRateConverter
+from hybrid_agent.risk.policy import RiskEngine
 from hybrid_agent.strategy import HybridAIStrategy, TrendMomentumStrategy
 
 _DASHBOARD_HTML = """<!DOCTYPE html>
@@ -84,15 +84,15 @@ _DASHBOARD_HTML = """<!DOCTYPE html>
     <div class="card">
       <h2>1. Link Trading Platform</h2>
       <label>Platform / Broker</label>
-      <select id="broker">
+      <select id="broker" onchange="suggestSymbols()">
         <option value="paper">Local Paper Simulator (Any OS)</option>
         <option value="mt5">XM MetaTrader 5 (Windows Demo)</option>
         <option value="alpaca">Alpaca US Stocks (Paper/Live)</option>
-        <option value="ccxt">CCXT Crypto Exchange (Sandbox)</option>
+        <option value="ccxt">CCXT Crypto Futures (Sandbox)</option>
       </select>
       <label>Symbols (comma-separated)</label>
       <input id="symbols" value="EURUSD, XAUUSD" />
-      <label>MT5 Login / Exchange ID (e.g. binance)</label>
+      <label>MT5 Login / Exchange ID (default: bybit)</label>
       <input id="loginOrEx" placeholder="MT5 Login ID or CCXT exchange_id" />
       <label>API Key / MT5 Password</label>
       <input id="secret1" type="password" placeholder="Password or API Key" />
@@ -165,6 +165,14 @@ async function api(path, body) {
   const res = await fetch(path, body ? {method:'POST', headers:{'Content-Type':'application/json','X-Hybrid-Token':HYBRID_TOKEN}, body:JSON.stringify(body)} : {});
   return res.json();
 }
+const DEFAULT_SYMBOLS = 'EURUSD, XAUUSD';
+const CRYPTO_SYMBOLS = 'BTC/USDT:USDT';
+function suggestSymbols() {
+  const el = document.getElementById('symbols');
+  const isCrypto = document.getElementById('broker').value === 'ccxt';
+  if (isCrypto && el.value === DEFAULT_SYMBOLS) el.value = CRYPTO_SYMBOLS;
+  else if (!isCrypto && el.value === CRYPTO_SYMBOLS) el.value = DEFAULT_SYMBOLS;
+}
 async function connectAccount() {
   const b = document.getElementById('broker').value;
   const v1 = document.getElementById('loginOrEx').value.trim();
@@ -172,7 +180,7 @@ async function connectAccount() {
     broker_type: b,
     symbols: document.getElementById('symbols').value.split(','),
     login: b === 'mt5' && v1 ? parseInt(v1, 10) : null,
-    exchange_id: b === 'ccxt' && v1 ? v1 : 'binance',
+    exchange_id: b === 'ccxt' && v1 ? v1 : 'bybit',
     password: document.getElementById('secret1').value,
     api_key: document.getElementById('secret1').value,
     server: document.getElementById('secret2').value,
@@ -367,7 +375,7 @@ class WebBotRuntime:
             server=str(payload.get("server") or ""),
             api_key=str(payload.get("api_key") or ""),
             api_secret=str(payload.get("api_secret") or ""),
-            exchange_id=str(payload.get("exchange_id") or "binance"),
+            exchange_id=str(payload.get("exchange_id") or "bybit"),
             require_demo=bool(payload.get("require_demo", True)),
             sandbox=bool(payload.get("sandbox", True)),
         )
@@ -396,23 +404,17 @@ class WebBotRuntime:
                 self.log(f"Qwen Market Researcher active ({active_llm}).")
 
             mgr = SymbolModelManager()
-            ml_model: LightGBMSignalModel | None = None
-            tf_enum = Timeframe.from_string(timeframe_str)
-            if symbols:
-                try:
-                    ml_model, rep = mgr.get_or_train(symbols[0], timeframe=tf_enum)
-                    if rep is not None:
-                        self.log(
-                            f"Trained {symbols[0]} ({tf_enum.value}) model ({rep.device_used}): val={rep.val_accuracy:.1%}"
-                        )
-                except Exception as exc:  # noqa: BLE001
-                    self.log(f"Auto-train skipped: {exc}")
+            ml_models = mgr.models_for(symbols, Timeframe.from_string(timeframe_str), self.log)
+            if self._stop_event.is_set():
+                return
 
-            risk = RiskEngine(
-                settings=AppSettings(), converter=SimpleFixedRateConverter({"USD": 1.0})
-            )
-            strat = HybridAIStrategy(base_strategy=TrendMomentumStrategy(), ml_model=ml_model)
+            settings = AppSettings()
             assert self.controller.broker is not None
+            risk = RiskEngine(
+                settings=settings,
+                converter=currency_converter_for(self.controller.broker, settings.account_currency),
+            )
+            strat = HybridAIStrategy(base_strategy=TrendMomentumStrategy(), ml_models=ml_models)
             agent = LiveTradingAgent(
                 broker=self.controller.broker,
                 strategy=strat,

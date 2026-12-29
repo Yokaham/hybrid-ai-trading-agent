@@ -292,7 +292,12 @@ class PortfolioRiskTracker:
         if not is_reduce_only and order.stop_loss_price is not None:
             sl_px = Decimal(str(order.stop_loss_price))
             entry_px = price_cap if price_cap is not None else reference_price
-            monetary_risk = abs(entry_px - sl_px) * qty * c_size
+            monetary_risk = portfolio.currency_converter.convert(
+                abs(entry_px - sl_px) * qty * c_size,
+                spec.profit_currency,
+                acct_curr,
+                as_of=utc_ts,
+            ).converted_amount
 
         if (
             self._aggregate_portfolio_risk_limit_pct is not None

@@ -3,7 +3,14 @@
 from datetime import UTC, datetime
 from unittest.mock import MagicMock, patch
 
-from hybrid_agent.data.news import RssNewsProvider, YahooNewsProvider, format_news_symbol
+import pytest
+
+from hybrid_agent.data.news import (
+    RssNewsProvider,
+    YahooNewsProvider,
+    format_news_symbol,
+    strip_broker_suffix,
+)
 
 
 def test_format_news_symbol_maps_fx_and_cfds() -> None:
@@ -68,3 +75,17 @@ def test_rss_news_provider_parses_xml() -> None:
     assert articles[0].article_id == "rss-1"
     assert articles[0].publisher == "FXStreet"
     assert articles[0].published_at == datetime(2025, 1, 10, 15, 0, tzinfo=UTC)
+
+
+@pytest.mark.parametrize(
+    ("symbol", "expected"),
+    [
+        ("BTC/USDT:USDT", "BTC-USD"),
+        ("SOL/USDT", "SOL-USD"),
+        ("eth/usdc:usdc", "ETH-USD"),
+        ("ETH/BTC", "ETH-BTC"),
+    ],
+)
+def test_exchange_pairs_map_to_yahoo_tickers(symbol: str, expected: str) -> None:
+    assert strip_broker_suffix(symbol) == expected
+    assert format_news_symbol(symbol) == expected

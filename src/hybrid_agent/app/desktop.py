@@ -29,14 +29,15 @@ from hybrid_agent.execution.brokers import (
     MT5Config,
     PaperBroker,
 )
+from hybrid_agent.execution.fx import currency_converter_for, historical_fx_rates
 from hybrid_agent.execution.live_runner import LiveTradingAgent
 from hybrid_agent.features.sentiment import (
     SentimentResult,
     SentimentTimelineBuilder,
 )
 from hybrid_agent.models.optimizer import OptimizationResult, WalkForwardOptimizer
-from hybrid_agent.risk.policy import RiskEngine, SimpleFixedRateConverter
-from hybrid_agent.strategy import HybridAIStrategy, TrendMomentumStrategy
+from hybrid_agent.risk.policy import RiskEngine
+from hybrid_agent.strategy import BaseStrategy, HybridAIStrategy, TrendMomentumStrategy
 
 
 @dataclass(frozen=True)
@@ -52,7 +53,7 @@ class AccountLinkParams:
     initial_paper_cash: float = 10_000.0
     api_key: str = ""
     api_secret: str = ""
-    exchange_id: str = "binance"
+    exchange_id: str = "bybit"
     sandbox: bool = True
 
 
@@ -166,6 +167,7 @@ class BotController:
         cfg = BacktestConfig(
             initial_cash=initial_cash,
             accounting_classification=AccountingClassification.LINEAR_CFD,
+            fx_rates=historical_fx_rates(self.data_provider, spec, "USD", tf, start, end),
         )
         sentiment_map = None
         if with_news:
@@ -186,7 +188,10 @@ class BotController:
         clean_sym = symbol.strip().upper()
         bars = self.data_provider.get_historical_bars(clean_sym, tf, start, end)
         spec = default_spec(clean_sym)
-        cfg = BacktestConfig(accounting_classification=AccountingClassification.LINEAR_CFD)
+        cfg = BacktestConfig(
+            accounting_classification=AccountingClassification.LINEAR_CFD,
+            fx_rates=historical_fx_rates(self.data_provider, spec, "USD", tf, start, end),
+        )
         return WalkForwardOptimizer(cfg, spec).optimize(bars, n_trials=trials)
 
     def fetch_and_score_news(self, symbol: str) -> tuple[SentimentResult, list[NewsArticle]]:
@@ -572,32 +577,20 @@ class TradingBotApp:
     def _build_live_agent(self) -> LiveTradingAgent:
         assert self.controller.broker is not None
         settings = AppSettings()
-        risk = RiskEngine(settings=settings, converter=SimpleFixedRateConverter({"USD": 1.0}))
-        base = TrendMomentumStrategy()
-        from hybrid_agent.models import ExperienceStore, LightGBMSignalModel, SymbolModelManager
-
-        mgr = SymbolModelManager()
-        symbols = list(self.controller.specs.keys())
-        ml_model: LightGBMSignalModel | None = None
-        if symbols:
-            try:
-                ml_model, rep = mgr.get_or_train(symbols[0])
-                if rep is not None:
-                    self._log(
-                        f"Trained dedicated {symbols[0]} model ({rep.device_used}): "
-                        f"samples={rep.samples}, val_acc={rep.val_accuracy:.1%}"
-                    )
-            except Exception as exc:  # noqa: BLE001
-                self._log(f"Auto-train skipped ({exc}); using rule+sentiment mode.")
-        if ml_model is None:
-            fallback_path = mgr.model_dir / "hybrid_lgbm.pkl"
-            if fallback_path.exists():
-                ml_model = LightGBMSignalModel.load(fallback_path)
-        strat = (
-            HybridAIStrategy(base_strategy=base, ml_model=ml_model)
-            if "Hybrid" in self.strategy_var.get()
-            else base
+        risk = RiskEngine(
+            settings=settings,
+            converter=currency_converter_for(self.controller.broker, settings.account_currency),
         )
+        base = TrendMomentumStrategy()
+        from hybrid_agent.models import ExperienceStore, SymbolModelManager
+
+        timeframe = Timeframe.from_string(self.timeframe_var.get())
+        strat: BaseStrategy = base
+        if "Hybrid" in self.strategy_var.get():
+            ml_models = SymbolModelManager().models_for(
+                list(self.controller.specs), timeframe, self._log
+            )
+            strat = HybridAIStrategy(base_strategy=base, ml_models=ml_models)
         return LiveTradingAgent(
             broker=self.controller.broker,
             strategy=strat,
@@ -606,7 +599,7 @@ class TradingBotApp:
             news_provider=self.controller.news_provider,
             sentiment_scorer=self.controller.sentiment_scorer,
             experience_store=ExperienceStore(),
-            timeframe=Timeframe.from_string(self.timeframe_var.get()),
+            timeframe=timeframe,
         )
 
     def _on_single_cycle(self) -> None:
