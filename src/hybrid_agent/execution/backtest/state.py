@@ -665,11 +665,13 @@ class OrderExecutionState:
             created_at=snap.order.created_at,
             updated_at=snap.order.updated_at,
         )
+        # The constructor only takes new orders, but a snapshot may hold filled or cancelled ones
         state = cls(
-            order=domain_order,
+            order=domain_order.model_copy(update={"status": OrderStatus.SUBMITTED}),
             submission_time=snap.submission_time,
             instrument_spec=instrument_spec,
         )
+        state._order = domain_order
         state._filled_quantity = snap.filled_quantity
         state._average_fill_price = snap.average_fill_price
         state._cumulative_fees = dict(snap.cumulative_fees)

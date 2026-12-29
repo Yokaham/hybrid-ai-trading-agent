@@ -2,6 +2,7 @@
 
 import logging
 import uuid
+from collections import deque
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
@@ -223,6 +224,8 @@ class EngineCoordinator:
         self._state = CoordinatorState.INITIALIZING
         self._run_id = uuid.uuid4().hex
         self._staged_sessions: dict[str, MatchingStagingSession] = {}
+        self._awaiting_reconciliation = False
+        self._deferred_matching: deque[OrderMatchingTriggerEvent] = deque()
         self._opening_observations: dict[str, OpeningMarketObservation] = {}
         self._latest_bars: dict[str, Bar] = {}
         self._latest_prices: dict[str, float] = {}
@@ -533,42 +536,12 @@ class EngineCoordinator:
                 raise UnsupportedEventTypeError(
                     f"Expected OrderMatchingTriggerEvent, got {type(ev)}"
                 )
-            active_orders = self.order_manager.get_active_orders(symbol=ev.symbol)
-            if ev.market_event_id in self._opening_observations:
-                obs = self._opening_observations[ev.market_event_id]
-                session = self.fill_engine.stage_opening_observation(
-                    obs,
-                    active_orders,
-                    run_id=self._run_id,
-                    expected_queue_reset_epoch=self.event_queue.reset_epoch,
-                )
+            if self._awaiting_reconciliation:
+                # A bar's close and the next bar's open share a timestamp. Matching the open now
+                # would use orders and fees from before the close's fills are booked.
+                self._deferred_matching.append(ev)
             else:
-                bar = self._latest_bars[ev.symbol]
-                bracket_map: dict[str, str] = {}
-                for snap in active_orders:
-                    b = self.order_manager.get_bracket_for_order(snap.order.id)
-                    if b is not None:
-                        bracket_map[snap.order.id] = b.bracket_id
-                session = self.fill_engine.stage_bar(
-                    bar,
-                    active_orders,
-                    ev.market_event_id,
-                    bracket_membership=bracket_map or None,
-                    run_id=self._run_id,
-                    availability_time=t_proc,
-                    expected_queue_reset_epoch=self.event_queue.reset_epoch,
-                )
-            reconcile_evt = StagedMatchingCompletedEvent(
-                timestamp=t_proc,
-                session_id=session.session_id,
-                market_event_id=ev.market_event_id,
-            )
-            queued = self.event_queue.enqueue(
-                reconcile_evt, priority=EventPriority.LEDGER_RECONCILIATION
-            )
-            self._staged_sessions[session.session_id] = replace(
-                session, expected_reconciliation_seq_id=queued.sequence_id
-            )
+                self._stage_matching(ev, t_proc)
 
         elif prio == EventPriority.LEDGER_RECONCILIATION:
             if isinstance(ev, StagedMatchingCompletedEvent):
@@ -579,6 +552,9 @@ class EngineCoordinator:
                     t_proc=t_proc,
                     pre_snap=pre_snap,
                 )
+                self._awaiting_reconciliation = False
+                if self._deferred_matching:
+                    self._stage_matching(self._deferred_matching.popleft(), t_proc)
             else:
                 return
 
@@ -597,6 +573,46 @@ class EngineCoordinator:
             self._max_drawdown_pct = max(self._max_drawdown_pct, marked.drawdown_pct)
             self._equity_curve.append((t_proc, marked.equity))
             self.risk_tracker.update_daily_loss(self.portfolio, t_proc)
+
+    def _stage_matching(self, ev: OrderMatchingTriggerEvent, t_proc: datetime) -> None:
+        """Match active orders against one market event and queue the fills for reconciliation."""
+        active_orders = self.order_manager.get_active_orders(symbol=ev.symbol)
+        if ev.market_event_id in self._opening_observations:
+            obs = self._opening_observations[ev.market_event_id]
+            session = self.fill_engine.stage_opening_observation(
+                obs,
+                active_orders,
+                run_id=self._run_id,
+                expected_queue_reset_epoch=self.event_queue.reset_epoch,
+            )
+        else:
+            bar = self._latest_bars[ev.symbol]
+            bracket_map: dict[str, str] = {}
+            for snap in active_orders:
+                b = self.order_manager.get_bracket_for_order(snap.order.id)
+                if b is not None:
+                    bracket_map[snap.order.id] = b.bracket_id
+            session = self.fill_engine.stage_bar(
+                bar,
+                active_orders,
+                ev.market_event_id,
+                bracket_membership=bracket_map or None,
+                run_id=self._run_id,
+                availability_time=t_proc,
+                expected_queue_reset_epoch=self.event_queue.reset_epoch,
+            )
+        reconcile_evt = StagedMatchingCompletedEvent(
+            timestamp=t_proc,
+            session_id=session.session_id,
+            market_event_id=ev.market_event_id,
+        )
+        queued = self.event_queue.enqueue(
+            reconcile_evt, priority=EventPriority.LEDGER_RECONCILIATION
+        )
+        self._staged_sessions[session.session_id] = replace(
+            session, expected_reconciliation_seq_id=queued.sequence_id
+        )
+        self._awaiting_reconciliation = True
 
     def _execute_priority_7_transaction(
         self,
@@ -716,6 +732,8 @@ class EngineCoordinator:
 
             self._run_id = uuid.uuid4().hex
             self._staged_sessions.clear()
+            self._awaiting_reconciliation = False
+            self._deferred_matching.clear()
             self._opening_observations.clear()
             self._latest_bars.clear()
             self._latest_prices.clear()
