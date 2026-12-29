@@ -22,7 +22,7 @@ from hybrid_agent.models.experience import ExperienceStore
 from hybrid_agent.models.profit_allocator import ProfitAllocator
 from hybrid_agent.risk.policy import RiskEngine
 from hybrid_agent.strategy.base import BaseStrategy, StrategyContext
-from hybrid_agent.strategy.scalping import compute_htf_trend
+from hybrid_agent.strategy.scalping import DEFAULT_BAR_LOOKBACK, compute_htf_trend
 
 logger = logging.getLogger(__name__)
 
@@ -55,7 +55,7 @@ class LiveTradingAgent:
         sentiment_scorer: BaseSentimentScorer | None = None,
         experience_store: ExperienceStore | None = None,
         timeframe: Timeframe = Timeframe.H1,
-        bar_lookback: int = 120,
+        bar_lookback: int = DEFAULT_BAR_LOOKBACK,
         allow_short: bool = True,
         state_path: str | Path | None = None,
         audit_log_path: str | Path | None = None,

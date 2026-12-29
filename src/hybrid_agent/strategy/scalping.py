@@ -14,6 +14,9 @@ from hybrid_agent.strategy.base import (
 )
 from hybrid_agent.strategy.trend_momentum import _round_to_tick, _round_volume
 
+# Bars of history the live bot looks at; backtests use the same window to get the same trend
+DEFAULT_BAR_LOOKBACK = 120
+
 
 def compute_htf_trend(bars: Sequence[Bar], factor: int = 4) -> int:
     """Compute Higher-Timeframe trend (+1 up, -1 down, 0 neutral) by aggregating `factor` bars."""

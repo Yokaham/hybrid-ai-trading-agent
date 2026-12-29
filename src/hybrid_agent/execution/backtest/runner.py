@@ -1,6 +1,7 @@
 """Event-driven historical backtest runner delegating to EngineCoordinator (Rev 3.9)."""
 
 import math
+from collections import deque
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
@@ -55,6 +56,7 @@ from hybrid_agent.execution.fx import FX_MAX_AGE, own_price_rates
 from hybrid_agent.features.chart_features import ChartFeatureExtractor
 from hybrid_agent.risk.policy import RiskEngine, SimpleFixedRateConverter
 from hybrid_agent.strategy.base import BaseStrategy, StrategyContext
+from hybrid_agent.strategy.scalping import DEFAULT_BAR_LOOKBACK, compute_htf_trend
 
 
 @dataclass(frozen=True)
@@ -210,6 +212,7 @@ class _BaseStrategyAdapter:
         self._portfolio = portfolio
         self._sentiment_by_time = sentiment_by_time or {}
         self._allow_short = allow_short
+        self._recent_bars: deque[Bar] = deque(maxlen=DEFAULT_BAR_LOOKBACK)
 
     def on_features(
         self, symbol: str, features: Mapping[str, Any], timestamp: datetime
@@ -217,6 +220,7 @@ class _BaseStrategyAdapter:
         bar = features.get("__bar__")
         if not isinstance(bar, Bar):
             return ()
+        self._recent_bars.append(bar)
         clean_feats = {k: float(v) for k, v in features.items() if k != "__bar__"}
         equity = float(self._portfolio.get_total_equity(as_of=timestamp))
         fx = self._portfolio.currency_converter.convert(
@@ -229,6 +233,7 @@ class _BaseStrategyAdapter:
             position=self._portfolio.positions.get_position(symbol),
             equity=equity,
             sentiment_score=self._sentiment_by_time.get(bar.end_time, 0.0),
+            htf_trend=compute_htf_trend(list(self._recent_bars)),
             allow_short=self._allow_short,
             fx_rate=float(fx.effective_rate),
         )
@@ -237,6 +242,7 @@ class _BaseStrategyAdapter:
 
     def reset(self) -> None:
         self._strategy.reset()
+        self._recent_bars.clear()
 
 
 class BacktestRunner:
